@@ -7624,10 +7624,22 @@ static void cmd_load_script(void *p)
     char *script = cmd->args[0].v.s;
     int64_t id = mp_load_user_script(mpctx, script);
     if (id > 0) {
+        mp_client_allow_script_unload(mpctx, id);
         struct mpv_node *res = &cmd->result;
         node_init(res, MPV_FORMAT_NODE_MAP, NULL);
         node_map_add_int64(res, "client_id", id);
     } else {
+        cmd->success = false;
+    }
+}
+
+static void cmd_unload_script(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    int64_t id = cmd->args[0].v.i64;
+
+    if (!mp_client_unload_script(cmd->mpctx, id)) {
+        MP_VERBOSE(cmd->mpctx, "Can't unload script client @%"PRIi64".\n", id);
         cmd->success = false;
     }
 }
@@ -8398,6 +8410,7 @@ const struct mp_cmd_def mp_cmds[] = {
     { "load-input-conf", cmd_load_input_conf, {{"filename", OPT_STRING(v.s)}} },
 
     { "load-script", cmd_load_script, {{"filename", OPT_STRING(v.s)}} },
+    { "unload-script", cmd_unload_script, {{"client-id", OPT_INT64(v.i64)}} },
 
     { "dump-cache", cmd_dump_cache, { {"start", OPT_TIME(v.d),
                                         .flags = M_OPT_ALLOW_NO},
