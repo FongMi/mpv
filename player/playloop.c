@@ -1047,6 +1047,21 @@ int handle_force_window(struct MPContext *mpctx, bool force)
     if (mpctx->vo_chain && !stalled_video)
         return 0;
 
+#if HAVE_ANDROID
+    // Android VOs require a real application Surface. Do not create a new GPU
+    // VO while the app is detached; a later wid update will restore it.
+    if (mpctx->opts->vo->WinID == 0 || mpctx->opts->vo->WinID == -1) {
+        if (!mpctx->vo_chain && mpctx->video_out)
+            uninit_video_out(mpctx);
+        return 0;
+    }
+    // With no track, only an explicitly configured direct VO is selected.
+    // Its idle window needs the OSD Surface too; wait for its option callback.
+    if (!mpctx->video_out && wants_android_direct_output(mpctx, NULL) &&
+        !should_use_android_direct_output(mpctx, NULL))
+        return 0;
+#endif
+
     if (!mpctx->opts->force_vo) {
         if (act && !mpctx->vo_chain)
             uninit_video_out(mpctx);
@@ -1055,6 +1070,12 @@ int handle_force_window(struct MPContext *mpctx, bool force)
 
     if (mpctx->opts->force_vo != 2 && !act)
         return 0;
+
+#if HAVE_ANDROID
+    if (mpctx->opts->vo->android_keep_video_frame && mpctx->video_out &&
+        vo_has_video_frame(mpctx->video_out))
+        return 0;
+#endif
 
     if (!mpctx->video_out) {
         struct vo_extra ex = {
@@ -1169,6 +1190,16 @@ static void handle_playback_restart(struct MPContext *mpctx)
 
     handle_update_cache(mpctx);
 
+    // Finish a queued seek before publishing the preceding restart, including
+    // audio-only and video-only playback.
+    if (mpctx->seek.type && (mpctx->audio_status == STATUS_READY ||
+                            mpctx->video_status == STATUS_READY)) {
+        handle_playback_time(mpctx);
+        mpctx->seek.flags &= ~MPSEEK_FLAG_DELAY;
+        execute_queued_seek(mpctx);
+        return;
+    }
+
     if (mpctx->video_status == STATUS_READY) {
         mpctx->video_status = STATUS_PLAYING;
         get_relative_time(mpctx);
@@ -1177,15 +1208,6 @@ static void handle_playback_restart(struct MPContext *mpctx)
     }
 
     if (mpctx->audio_status == STATUS_READY) {
-        // If a new seek is queued while the current one finishes, don't
-        // actually play the audio, but resume seeking immediately.
-        if (mpctx->seek.type && mpctx->video_status == STATUS_PLAYING) {
-            handle_playback_time(mpctx);
-            mpctx->seek.flags &= ~MPSEEK_FLAG_DELAY; // immediately
-            execute_queued_seek(mpctx);
-            return;
-        }
-
         audio_start_ao(mpctx);
     }
 
@@ -1337,7 +1359,7 @@ void run_playloop(struct MPContext *mpctx)
 
     update_demuxer_properties(mpctx);
 
-    update_vo_chain_el_pair(mpctx);
+    update_vo_chain_el_state(mpctx);
 
     handle_cursor_autohide(mpctx);
     handle_vo_events(mpctx);

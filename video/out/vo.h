@@ -126,6 +126,11 @@ enum mp_voctrl {
 
     // The Android embedding application changed the secondary OSD size.
     VOCTRL_UPDATE_OSD_SIZE,
+    // Replace or detach the independent Android OSD Surface.
+    VOCTRL_UPDATE_OSD_SURFACE,
+
+    // Whether the Android host owns video scale and pan on a separate Surface.
+    VOCTRL_GET_ANDROID_VIDEO_SURFACE_TRANSFORM, // bool*
 
     // Replace or detach the platform window without recreating the VO.
     VOCTRL_UPDATE_WINDOW,
@@ -154,6 +159,13 @@ enum mp_content_type {
 #define VO_ERROR        -1
 #define VO_NOTAVAIL     -2
 #define VO_NOTIMPL      -3
+
+struct vo_android_surface_frame {
+    int64_t token;
+    int64_t wid;
+    int width;
+    int height;
+};
 
 // VOCTRL_UPDATE_PLAYBACK_STATE
 struct voctrl_playback_state {
@@ -559,6 +571,14 @@ int vo_reconfig2(struct vo *vo, struct mp_image *img);
 
 int vo_control(struct vo *vo, int request, void *data);
 void vo_control_async(struct vo *vo, int request, void *data);
+#if HAVE_ANDROID
+// VO-thread publication and core-thread queries of the last applied Surface state.
+void vo_android_publish_surface_frame(struct vo *vo,
+    const struct vo_android_surface_frame *frame);
+void vo_get_android_surface_frame(struct vo *vo, const struct mp_vo_opts *opts,
+    struct vo_android_surface_frame *frame);
+bool vo_get_android_video_surface_transform(struct vo *vo);
+#endif
 bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts);
 bool vo_is_visible(struct vo *vo);
 void vo_queue_frame(struct vo *vo, struct vo_frame *frame);
@@ -569,6 +589,8 @@ void vo_request_wakeup_on_done(struct vo *vo);
 void vo_report_backend_error(struct vo *vo);
 bool vo_query_backend_error(struct vo *vo);
 bool vo_has_frame(struct vo *vo);
+bool vo_has_rendered_frame(struct vo *vo);
+bool vo_has_video_frame(struct vo *vo);
 void vo_redraw(struct vo *vo);
 bool vo_want_redraw(struct vo *vo);
 void vo_seek_reset(struct vo *vo);

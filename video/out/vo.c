@@ -46,6 +46,10 @@
 #include "osdep/io.h"
 #include "osdep/threads.h"
 
+#if HAVE_ANDROID
+#include "android_common.h"
+#endif
+
 extern const struct vo_driver video_out_mediacodec_embed;
 extern const struct vo_driver video_out_x11;
 extern const struct vo_driver video_out_vdpau;
@@ -148,11 +152,17 @@ struct vo_internal {
     mp_mutex lock;
     mp_cond wakeup;
 
+#if HAVE_ANDROID
+    struct vo_android_surface_frame android_surface_frame;
+    bool android_video_surface_transform;
+#endif
     bool need_wakeup;
     bool terminate;
 
     bool hasframe;
     bool hasframe_rendered;
+    bool has_video_frame;           // a video frame was submitted to this output
+    int64_t video_wid;              // Surface owning the submitted frame
     bool request_redraw;            // redraw request from player to VO
     bool want_redraw;               // redraw request from VO to player
     bool send_reset;                // send VOCTRL_RESET
@@ -269,8 +279,69 @@ static void read_opts(struct vo *vo)
 
     mp_mutex_lock(&in->lock);
     in->timing_offset = (uint64_t)(MP_TIME_S_TO_NS(vo->opts->timing_offset));
+    if (in->video_wid != vo->opts->WinID) {
+        in->has_video_frame = false;
+        in->video_wid = vo->opts->WinID;
+    }
     mp_mutex_unlock(&in->lock);
 }
+
+#if HAVE_ANDROID
+static void set_android_video_surface_transform(struct vo *vo, bool active)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool changed = in->android_video_surface_transform != active;
+    in->android_video_surface_transform = active;
+    mp_mutex_unlock(&in->lock);
+    if (changed)
+        vo_event(vo, VO_EVENT_WIN_STATE);
+}
+
+static void update_android_video_surface_transform(struct vo *vo)
+{
+    bool active = false;
+    if (vo->driver->control &&
+        vo->driver->control(vo, VOCTRL_GET_ANDROID_VIDEO_SURFACE_TRANSFORM,
+                            &active) <= 0)
+        active = false;
+    set_android_video_surface_transform(vo, active);
+}
+
+bool vo_get_android_video_surface_transform(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool active = in->android_video_surface_transform;
+    mp_mutex_unlock(&in->lock);
+    return active;
+}
+
+void vo_android_publish_surface_frame(struct vo *vo,
+    const struct vo_android_surface_frame *frame)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    in->android_surface_frame = *frame;
+    mp_mutex_unlock(&in->lock);
+}
+
+void vo_get_android_surface_frame(struct vo *vo, const struct mp_vo_opts *opts,
+    struct vo_android_surface_frame *out)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    struct vo_android_surface_frame frame = in->android_surface_frame;
+    mp_mutex_unlock(&in->lock);
+    // The core may already have requested a replacement that the VO has not applied.
+    struct vo_android_surface_frame request;
+    *out = (struct vo_android_surface_frame){0};
+    if (vo_android_parse_surface_frame_request(opts, &request) &&
+        frame.token == request.token && frame.wid == request.wid &&
+        frame.width == request.width && frame.height == request.height)
+        *out = frame;
+}
+#endif
 
 static void update_opts(void *p)
 {
@@ -284,6 +355,9 @@ static void update_opts(void *p)
             // Unlike VOCTRL_VO_OPTS_CHANGED, often not propagated to backends.
             vo->driver->control(vo, VOCTRL_SET_PANSCAN, NULL);
         }
+#if HAVE_ANDROID
+        update_android_video_surface_transform(vo);
+#endif
     }
 }
 
@@ -1334,6 +1408,7 @@ static bool render_frame(struct vo *vo)
         in->last_due = due;
 
     bool use_vsync = in->current_frame->display_synced && !in->paused;
+    bool is_video_frame = frame->current != NULL;
     if (use_vsync && !in->expecting_vsync) // first DS frame in a row
         in->prev_vsync = now;
     in->expecting_vsync = use_vsync;
@@ -1388,6 +1463,8 @@ static bool render_frame(struct vo *vo)
         mp_mutex_lock(&in->lock);
         in->dropped_frame = prev_drop_count < vo->in->drop_count;
         in->rendering = false;
+        if (in->visible && is_video_frame)
+            in->has_video_frame = true;
 
         in->refresh_kind = have_feedback ? vsync.refresh_kind : VO_REFRESH_UNKNOWN;
         record_present(in, (struct present_record){present_time, pts, due});
@@ -1457,6 +1534,15 @@ static void do_redraw(struct vo *vo)
     mp_mutex_lock(&in->lock);
     in->request_redraw = false;
 
+    // After reset/reconfig, keep the submitted Surface buffer until a new
+    // video frame arrives. The old image may no longer match the VO config.
+    if (vo->opts->android_keep_video_frame && in->has_video_frame &&
+        !in->hasframe_rendered)
+    {
+        mp_mutex_unlock(&in->lock);
+        return;
+    }
+
     if ((vo->driver->caps & VO_CAP_UNTIMED) ||
         ((vo->driver->caps & VO_CAP_NORETAIN) &&
          !(vo->driver->caps & VO_CAP_NORETAIN_REDRAW)))
@@ -1478,10 +1564,18 @@ static void do_redraw(struct vo *vo)
     frame->pts = 0;
     frame->duration = -1;
     record_present(in, (struct present_record){0});
+    bool is_video_frame = frame->current != NULL;
     mp_mutex_unlock(&in->lock);
 
-    vo->driver->draw_frame(vo, frame);
+    bool visible = vo->driver->draw_frame(vo, frame);
     vo->driver->flip_page(vo);
+
+    // NORETAIN redraws only update overlays, leaving the video Surface intact.
+    if (visible && !(vo->driver->caps & VO_CAP_NORETAIN)) {
+        mp_mutex_lock(&in->lock);
+        in->has_video_frame = is_video_frame;
+        mp_mutex_unlock(&in->lock);
+    }
 
     if (frame != &dummy && !(vo->driver->caps & VO_CAP_FRAMEOWNER))
         talloc_free(frame);
@@ -1509,6 +1603,10 @@ static MP_THREAD_VOID vo_thread(void *ptr)
     }
 
     int r = vo->driver->preinit(vo) ? -1 : 0;
+#if HAVE_ANDROID
+    if (r >= 0)
+        update_android_video_surface_transform(vo);
+#endif
     mp_rendezvous(vo, r); // init barrier
     if (r < 0)
         goto done;
@@ -1598,6 +1696,10 @@ static MP_THREAD_VOID vo_thread(void *ptr)
     talloc_free(in->current_frame);
     in->current_frame = NULL;
     vo->driver->uninit(vo);
+#if HAVE_ANDROID
+    set_android_video_surface_transform(vo, false);
+    vo_android_publish_surface_frame(vo, &(struct vo_android_surface_frame){0});
+#endif
 done:
     TA_FREEP(&in->dr_helper);
     MP_THREAD_RETURN();
@@ -1673,6 +1775,26 @@ void vo_seek_reset(struct vo *vo)
 bool vo_has_frame(struct vo *vo)
 {
     return vo->in->hasframe;
+}
+
+// Whether a frame reached draw_frame since the last seek or reconfiguration.
+bool vo_has_rendered_frame(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool rendered = in->hasframe_rendered;
+    mp_mutex_unlock(&in->lock);
+    return rendered;
+}
+
+// Unlike vo_has_frame(), this survives seek/reset/reconfig on the same Surface.
+bool vo_has_video_frame(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool r = in->has_video_frame;
+    mp_mutex_unlock(&in->lock);
+    return r;
 }
 
 static void run_query_format(void *p)

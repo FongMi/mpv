@@ -40,6 +40,7 @@ static EGLBoolean counted_swap_interval(EGLDisplay display, EGLint interval)
 struct vo_android_state {
     ANativeWindow *window;
     JNIEnv *env;
+    int presentations;
 };
 
 struct probe {
@@ -92,6 +93,13 @@ bool vo_android_surface_size(struct vo *vo, int *width, int *height)
     *width = vo->opts->android_surface_size.w;
     *height = vo->opts->android_surface_size.h;
     return *width > 0 && *height > 0;
+}
+
+void vo_android_surface_frame_presented(struct vo *vo, int w, int h)
+{
+    assert(last_swap_result == EGL_TRUE);
+    assert(w == vo->dwidth && h == vo->dheight);
+    vo->android->presentations++;
 }
 
 void ra_gl_ctx_resize(struct ra_swapchain *swapchain, int width, int height, int fbo)
@@ -202,8 +210,11 @@ Java_org_mpv_egl_NativeProbe_swapProbe(
 {
     struct probe *probe = (void *)(intptr_t)handle;
     int before = swap_calls;
+    int presented = probe->android.presentations;
+    last_swap_result = EGL_FALSE;
     android_swap_buffers(&probe->ctx);
-    return swap_calls == before + 1 && last_swap_result == EGL_TRUE;
+    return swap_calls == before + 1 && last_swap_result == EGL_TRUE &&
+           probe->android.presentations == presented + 1;
 }
 
 JNIEXPORT jintArray JNICALL

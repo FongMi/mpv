@@ -103,6 +103,48 @@ if features['lua']
     endif
 endif
 
+hwdec_policy_header = custom_target('hwdec-policy-functions',
+    input: files('../video/decode/vd_lavc.c', '../player/command.c',
+                 '../filters/f_decoder_wrapper.c', '../filters/f_decoder_wrapper.h'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'hwdec_policy_functions.h',
+    command: [python, files('hwdec_policy.py'), '--generate', '@OUTPUT@'])
+hwdec_policy = executable('hwdec-policy', ['hwdec_policy.c', hwdec_policy_header])
+test('hwdec-policy', hwdec_policy)
+
+android_surface_frame_header = custom_target('android-surface-frame-functions',
+    input: files('../video/out/android_common.c', '../video/out/vo.h',
+                 '../player/command.c', '../player/command.h', '../video/out/vo.c',
+                 '../sub/osd.c',
+                 '../video/out/vo_gpu_next.c', '../video/out/gpu_next/video.c',
+                 '../video/out/vo_gpu.c', '../video/out/vo_mediacodec_embed.c',
+                 '../video/out/opengl/context_android.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'android_surface_frame_functions.h',
+    command: [python, files('android_surface_frame.py'), '--generate', '@OUTPUT@'])
+android_surface_frame = executable('android-surface-frame',
+    ['android_surface_frame.c', android_surface_frame_header])
+test('android-surface-frame', android_surface_frame)
+
+android_video_output_header = custom_target('android-video-output-functions',
+    input: files('../player/video.c', '../player/loadfile.c',
+                 '../player/playloop.c', '../player/command.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'android_video_output_functions.h',
+    command: [python, files('android_video_output.py'), '--generate', '@OUTPUT@'])
+android_video_output_cargs = ['-Wno-unused-parameter']
+if cc.get_argument_syntax() == 'msvc'
+    android_video_output_cargs = ['/wd4100']
+endif
+android_video_output = executable('android-video-output',
+    ['android_video_output.c', android_video_output_header],
+    c_args: android_video_output_cargs)
+test('android-video-output', android_video_output)
+non_android_video_output = executable('non-android-video-output',
+    ['android_video_output.c', android_video_output_header],
+    c_args: android_video_output_cargs + ['-DHAVE_ANDROID=0'])
+test('non-android-video-output', non_android_video_output)
+
 target_hint_functions = custom_target('target-hint-functions',
     input: files('../video/out/gpu/video.c', '../video/out/gpu/video.h',
                  '../video/out/gpu_next/video.c'),
@@ -146,6 +188,25 @@ aframe = executable('aframe', 'aframe.c', include_directories: incdir,
                     dependencies: [libavutil], objects: aframe_objects,
                     link_with: test_utils)
 test('aframe', aframe)
+
+android_osd_source = custom_target('android-osd-contracts-source',
+    input: files('../video/out/android_osd_overlay.c', '../video/out/aspect.c',
+                 '../player/command.c', '../sub/osd.c', '../sub/sd_ass.c',
+                 '../sub/sd_lavc.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'android_osd_contracts.c',
+    command: [python, files('android_osd_overlay.py'), '--generate', '@OUTPUT@'])
+android_osd = executable('android-osd-contracts', android_osd_source,
+                         dependencies: libm)
+test('android-osd-contracts', android_osd)
+
+android_frame_functions = custom_target('android-frame-contracts-functions',
+    input: files('../video/out/vo.c', '../player/playloop.c'),
+    output: 'vo_android_frame_functions.h',
+    command: [python, files('vo_android_frame.py'), '--generate', '@OUTPUT@'])
+android_frame = executable('android-frame-contracts',
+                          ['vo_android_frame.c', android_frame_functions])
+test('android-frame-contracts', android_frame)
 
 json = executable('json', 'json.c', include_directories: [incdir, incdir_public], link_with: test_utils)
 test('json', json)
@@ -360,6 +421,14 @@ dvd_segment_header = custom_target('dvd-segment-functions',
     command: [python, files('dvd_segments.py'), '--generate', '@OUTPUT@'])
 dvd_segments = executable('dvd-segments', ['dvd_segments.c', dvd_segment_header])
 test('dvd-segments', dvd_segments)
+
+decoder_lifecycle_header = custom_target('decoder-lifecycle-functions',
+    input: files('../player/video.c', '../player/audio.c', '../player/playloop.c'),
+    output: 'decoder_lifecycle_functions.h',
+    depend_files: files('vo_android_frame.py'),
+    command: [python, files('decoder_lifecycle.py'), '--generate', '@OUTPUT@'])
+decoder_lifecycle = executable('decoder-lifecycle', ['decoder_lifecycle.c', decoder_lifecycle_header])
+test('decoder-lifecycle', decoder_lifecycle)
 
 filter_options_header = custom_target('filter-options-functions',
     input: files('../player/command.c'),

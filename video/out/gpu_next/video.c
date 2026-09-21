@@ -1656,8 +1656,11 @@ void mppl_video_skip_frame(struct mppl_video *p, struct vo_frame *frame)
 bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                              const struct pl_swapchain_frame *swframe, int fb_depth,
                              const struct pl_color_space *hint,
-                             struct mp_image_params *target_params)
+                             bool external_osd,
+                             struct mp_image_params *target_params,
+                             bool *rendered_video)
 {
+    *rendered_video = false;
     p->fb_depth = fb_depth;
     pl_options pars = p->pars;
     pl_gpu gpu = p->gpu;
@@ -1782,7 +1785,7 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
             struct mp_image *mpi = image->user_data;
             struct frame_priv *fp = mpi->priv;
             apply_crop(image, p->src, p->image_params.w, p->image_params.h);
-            if (opts->blend_subs) {
+            if (opts->blend_subs && !external_osd) {
                 if (frame->redraw)
                     p->osd_sync++;
                 if (fp->osd_sync < p->osd_sync) {
@@ -1829,14 +1832,16 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
             update_hook_opts_dynamic(p, p->hooks[i], frame->current);
     }
 
-    // The overlays of the target are rendered with the nearest frame as reference.
-    stats_time_start(p->stats, "osd-update");
-    update_overlays(p, p->osd_res,
-                    (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
-                    PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
-                    pl_frame_mix_nearest(&mix),
-                    frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
-    stats_time_end(p->stats, "osd-update");
+    if (!external_osd) {
+        // The overlays of the target are rendered with the nearest frame as reference.
+        stats_time_start(p->stats, "osd-update");
+        update_overlays(p, p->osd_res,
+                        (frame->current && opts->blend_subs) ? OSD_DRAW_OSD_ONLY : 0,
+                        PL_OVERLAY_COORDS_DST_FRAME, &p->osd_state, &target, frame->current,
+                        pl_frame_mix_nearest(&mix),
+                        frame->current ? frame->current->params.stereo3d : 0, get_ref_luma(p));
+        stats_time_end(p->stats, "osd-update");
+    }
 
     // Render frame
     stats_time_start(p->stats, "render");
@@ -1862,6 +1867,7 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
 
     p->is_interpolated = pts_offset != 0 && mix.num_frames > 1;
     valid = true;
+    *rendered_video = mix.num_frames > 0;
     // fall through
 
 done:

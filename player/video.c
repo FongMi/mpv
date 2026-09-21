@@ -42,9 +42,11 @@
 #include "stream/stream.h"
 #include "sub/osd.h"
 #include "video/hwdec.h"
+#include "video/decode/vd_lavc.h"
 #include "filters/f_decoder_wrapper.h"
 #include "filters/f_enhancement_pair.h"
 #include "video/out/gpu/video.h"
+#include "video/out/gpu/context.h"
 #include "video/out/vo.h"
 
 #include "core.h"
@@ -129,7 +131,11 @@ void reset_video_state(struct MPContext *mpctx)
     mpctx->display_sync_error = 0;
     mpctx->display_sync_active = 0;
 
-    mpctx->video_status = mpctx->vo_chain ? STATUS_SYNCING : STATUS_EOF;
+    // Keep the selected track for a late Surface, but let audio start and drain
+    // independently while there is no video output chain.
+    bool pending = is_android_video_output_waiting_for_surface(mpctx) &&
+                   !mpctx->ao_chain;
+    mpctx->video_status = mpctx->vo_chain || pending ? STATUS_SYNCING : STATUS_EOF;
 }
 
 void uninit_video_out(struct MPContext *mpctx)
@@ -204,6 +210,7 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
     if (!mp_decoder_wrapper_reinit(track->dec))
         goto err_out;
 
+    track->dec_failed = false;
     return 1;
 
 err_out:
@@ -230,6 +237,26 @@ static void filter_update_subtitles(void *ctx, double pts)
 
     if (osd_get_render_subs_in_filter(mpctx->osd))
         update_subtitles(mpctx, pts);
+}
+
+static void handle_video_init_failure(struct MPContext *mpctx,
+                                      struct track *track)
+{
+    if (is_android_dolby_vision_direct_output_active(mpctx) &&
+        should_use_android_dolby_vision_direct_output(mpctx, track))
+    {
+        MP_WARN(mpctx, "Direct Dolby Vision initialization failed; retrying "
+                       "this track through the configured video output.\n");
+        mpctx->android_dolby_vision_direct_failed_track = track;
+        uninit_video_out(mpctx);
+        mpctx->error_playing = 0;
+        handle_force_window(mpctx, true);
+        reinit_video_chain_src(mpctx, track);
+        return;
+    }
+    uninit_video_chain(mpctx);
+    error_on_track(mpctx, track);
+    handle_force_window(mpctx, true);
 }
 
 // Create the track's decoder and connect it to the filter chain.
@@ -264,15 +291,22 @@ void reinit_video_decoder(struct MPContext *mpctx)
 {
     struct vo_chain *vo_c = mpctx->vo_chain;
     mp_assert(vo_c->track && !vo_c->track->dec);
-    // init_video_decoder() deselects the track and destroys the chain on failure.
-    if (!vo_chain_init_decoder(mpctx, vo_c))
+    if (!vo_chain_init_decoder(mpctx, vo_c)) {
+        handle_video_init_failure(mpctx, vo_c->track);
         return;
+    }
     // The filter chain still holds the old decoder's EOF.
     mp_filter_reset(vo_c->filter->f);
     reset_video_state(mpctx);
 }
 
 #if HAVE_ANDROID
+static bool is_android_dolby_vision_track(struct track *track)
+{
+    return track && track->stream && track->stream->codec &&
+           track->stream->codec->dovi;
+}
+
 static bool should_prefer_android_hdr_output(struct MPContext *mpctx,
                                              struct track *track)
 {
@@ -304,7 +338,112 @@ static bool should_prefer_android_hdr_output(struct MPContext *mpctx,
     return codec->color.transfer == PL_COLOR_TRC_UNKNOWN &&
            (!avp || avp->color_trc == AVCOL_TRC_UNSPECIFIED);
 }
+#endif
 
+bool wants_android_dolby_vision_direct_output(struct MPContext *mpctx,
+                                              struct track *track)
+{
+#if HAVE_ANDROID
+    return is_android_dolby_vision_track(track) &&
+           mpctx->opts->vo->android_dolby_vision_output ==
+               ANDROID_DOLBY_VISION_OUTPUT_DIRECT &&
+           vd_lavc_hwdec_api_preferred(mpctx->opts, "mediacodec",
+                                       track->stream->codec->codec) &&
+           mpctx->android_dolby_vision_direct_failed_track != track;
+#else
+    return false;
+#endif
+}
+
+static bool android_direct_output_surfaces_ready(struct MPContext *mpctx)
+{
+#if HAVE_ANDROID
+    bool video_surface_ready =
+        mpctx->opts->vo->WinID != 0 && mpctx->opts->vo->WinID != -1;
+    // The overlay can detach independently after direct output is active. The
+    // MediaCodec video Surface cannot: losing it tears the direct VO down.
+    bool osd_surface_ready =
+        (mpctx->opts->vo->android_osd_wid != 0 &&
+         mpctx->opts->vo->android_osd_wid != -1) ||
+        is_android_dolby_vision_direct_output_active(mpctx);
+    return video_surface_ready && osd_surface_ready;
+#else
+    return false;
+#endif
+}
+
+static bool is_android_direct_output_forced(struct MPContext *mpctx)
+{
+#if HAVE_ANDROID
+    struct m_obj_settings *drivers = mpctx->opts->vo->video_driver_list;
+    return drivers && drivers[0].name && !drivers[1].name &&
+           strcmp(drivers[0].name, "mediacodec_embed") == 0;
+#else
+    return false;
+#endif
+}
+
+static bool android_video_output_needs_surface(struct MPContext *mpctx)
+{
+#if HAVE_ANDROID
+    if (is_android_direct_output_forced(mpctx))
+        return !android_direct_output_surfaces_ready(mpctx);
+
+    struct m_obj_settings *drivers = mpctx->opts->vo->video_driver_list;
+    for (int n = 0; drivers && drivers[n].name; n++) {
+        const char *name = drivers[n].name;
+        if (name[0] && strcmp(name, "gpu") != 0 && strcmp(name, "gpu-next") != 0 &&
+            strcmp(name, "mediacodec_embed") != 0)
+            return false;
+    }
+    struct ra_ctx_opts *ra_opts = mpctx->opts->ra_ctx_opts;
+    struct m_obj_settings *contexts = ra_opts ? ra_opts->context_list : NULL;
+    for (int n = 0; contexts && contexts[n].name; n++) {
+        const char *name = contexts[n].name;
+        if (strcmp(name, "auto") != 0 && strcmp(name, "android") != 0 &&
+            strcmp(name, "androidvk") != 0)
+            return false;
+    }
+    return mpctx->opts->vo->WinID == 0 || mpctx->opts->vo->WinID == -1;
+#else
+    return false;
+#endif
+}
+
+bool is_android_video_output_waiting_for_surface(struct MPContext *mpctx)
+{
+    return !mpctx->stop_play && !mpctx->vo_chain &&
+           mpctx->current_track[0][STREAM_VIDEO] &&
+           android_video_output_needs_surface(mpctx);
+}
+
+bool wants_android_direct_output(struct MPContext *mpctx, struct track *track)
+{
+    return is_android_direct_output_forced(mpctx) ||
+           wants_android_dolby_vision_direct_output(mpctx, track);
+}
+
+bool should_use_android_direct_output(struct MPContext *mpctx,
+                                     struct track *track)
+{
+    return wants_android_direct_output(mpctx, track) &&
+           android_direct_output_surfaces_ready(mpctx);
+}
+
+bool should_use_android_dolby_vision_direct_output(struct MPContext *mpctx,
+                                                   struct track *track)
+{
+    return wants_android_dolby_vision_direct_output(mpctx, track) &&
+           android_direct_output_surfaces_ready(mpctx);
+}
+
+bool is_android_dolby_vision_direct_output_active(struct MPContext *mpctx)
+{
+    return mpctx->video_out &&
+           (mpctx->video_out->driver->caps & VO_CAP_NATIVE_DOVI);
+}
+
+#if HAVE_ANDROID
 static bool is_android_opengl_output_active(struct MPContext *mpctx)
 {
     return mpctx->video_out && mpctx->video_out->context_name &&
@@ -317,7 +456,21 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
 {
     mp_assert(!mpctx->vo_chain);
 
-    bool replace_video_out = false;
+    // Keep the selected track until the embedding Surface callback can create
+    // its output. Blocking VO init would also block that callback in the core.
+    if ((track || is_android_direct_output_forced(mpctx)) &&
+        android_video_output_needs_surface(mpctx))
+    {
+        reset_video_state(mpctx);
+        return;
+    }
+
+    bool use_dovi_direct =
+        should_use_android_dolby_vision_direct_output(mpctx, track);
+    bool replace_video_out =
+        mpctx->video_out &&
+        is_android_dolby_vision_direct_output_active(mpctx) !=
+            should_use_android_direct_output(mpctx, track);
     bool prefer_hdr_output = false;
 #if HAVE_ANDROID
     prefer_hdr_output = should_prefer_android_hdr_output(mpctx, track);
@@ -337,7 +490,21 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
             .wakeup_ctx = mpctx,
             .prefer_hdr_output = prefer_hdr_output,
         };
-        mpctx->video_out = init_best_video_out(mpctx->global, &ex);
+        if (use_dovi_direct) {
+            MP_INFO(mpctx, "Using direct MediaCodec Surface output for "
+                    "Dolby Vision.\n");
+            mpctx->video_out =
+                init_video_out_by_name(mpctx->global, &ex,
+                                       "mediacodec_embed");
+            if (!mpctx->video_out) {
+                MP_WARN(mpctx, "Direct Dolby Vision output is unavailable; "
+                               "falling back to the configured video output.\n");
+                mpctx->android_dolby_vision_direct_failed_track = track;
+            }
+        }
+        if (!mpctx->video_out) {
+            mpctx->video_out = init_best_video_out(mpctx->global, &ex);
+        }
         if (!mpctx->video_out) {
             MP_FATAL(mpctx, "Error opening/initializing "
                     "the selected video_out (--vo) device.\n");
@@ -368,7 +535,7 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
             goto err_out;
     }
 
-    update_vo_chain_el_pair(mpctx);
+    update_vo_chain_el_state(mpctx);
 
     if (!recreate_video_filters(mpctx))
         goto err_out;
@@ -384,9 +551,7 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
     return;
 
 err_out:
-    uninit_video_chain(mpctx);
-    error_on_track(mpctx, track);
-    handle_force_window(mpctx, true);
+    handle_video_init_failure(mpctx, track);
 }
 
 // Try to refresh the video by doing a precise seek to the currently displayed
@@ -690,6 +855,30 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
 
     mp_decoder_wrapper_control(dec, VDCTRL_CHECK_FORCED_EOF, &forced_eof);
     return forced_eof;
+}
+
+static bool fallback_from_android_dolby_vision_direct(
+    struct MPContext *mpctx, struct track *track)
+{
+    if (!is_android_dolby_vision_direct_output_active(mpctx) ||
+        !should_use_android_dolby_vision_direct_output(mpctx, track))
+        return false;
+
+    MP_WARN(mpctx, "Direct Dolby Vision output failed; retrying this track "
+                   "through the configured video output.\n");
+    double last_pts = mpctx->video_pts;
+    if (track->dec && last_pts != MP_NOPTS_VALUE) {
+        mp_decoder_wrapper_suspend(track->dec);
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, last_pts, MPSEEK_EXACT, 0);
+        execute_queued_seek(mpctx);
+    }
+    uninit_video_out(mpctx);
+    mpctx->android_dolby_vision_direct_failed_track = track;
+    mpctx->error_playing = 0;
+    handle_force_window(mpctx, true);
+    reinit_video_chain(mpctx);
+    mp_wakeup_core(mpctx);
+    return true;
 }
 
 /* Update avsync before a new video frame is displayed. Actually, this can be
@@ -1165,6 +1354,10 @@ void write_video(struct MPContext *mpctx)
     struct vo_chain *vo_c = mpctx->vo_chain;
     struct vo *vo = vo_c->vo;
 
+    if (is_android_dolby_vision_direct_output_active(mpctx) &&
+        vo_query_backend_error(vo))
+        goto error;
+
     if (vo_c->filter->reconfig_happened) {
         mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
         vo_c->filter->reconfig_happened = false;
@@ -1204,6 +1397,8 @@ void write_video(struct MPContext *mpctx)
         if (check_for_hwdec_fallback(mpctx))
             return;
         if (check_for_forced_eof(mpctx)) {
+            if (fallback_from_android_dolby_vision_direct(mpctx, track))
+                return;
             uninit_video_chain(mpctx);
             handle_force_window(mpctx, true);
             return;
@@ -1444,6 +1639,8 @@ void write_video(struct MPContext *mpctx)
     return;
 
 error:
+    if (fallback_from_android_dolby_vision_direct(mpctx, track))
+        return;
     MP_FATAL(mpctx, "Could not initialize video chain.\n");
     uninit_video_chain(mpctx);
     error_on_track(mpctx, track);
