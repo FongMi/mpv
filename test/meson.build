@@ -103,6 +103,15 @@ if features['lua']
     endif
 endif
 
+hwdec_policy_header = custom_target('hwdec-policy-functions',
+    input: files('../video/decode/vd_lavc.c', '../player/command.c',
+                 '../filters/f_decoder_wrapper.c', '../filters/f_decoder_wrapper.h'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'hwdec_policy_functions.h',
+    command: [python, files('hwdec_policy.py'), '--generate', '@OUTPUT@'])
+hwdec_policy = executable('hwdec-policy', ['hwdec_policy.c', hwdec_policy_header])
+test('hwdec-policy', hwdec_policy)
+
 target_hint_functions = custom_target('target-hint-functions',
     input: files('../video/out/gpu/video.c', '../video/out/gpu/video.h',
                  '../video/out/gpu_next/video.c'),
@@ -367,6 +376,14 @@ dvd_segment_header = custom_target('dvd-segment-functions',
     command: [python, files('dvd_segments.py'), '--generate', '@OUTPUT@'])
 dvd_segments = executable('dvd-segments', ['dvd_segments.c', dvd_segment_header])
 test('dvd-segments', dvd_segments)
+
+decoder_lifecycle_header = custom_target('decoder-lifecycle-functions',
+    input: files('../player/video.c', '../player/audio.c', '../player/playloop.c'),
+    output: 'decoder_lifecycle_functions.h',
+    depend_files: files('vo_android_frame.py'),
+    command: [python, files('decoder_lifecycle.py'), '--generate', '@OUTPUT@'])
+decoder_lifecycle = executable('decoder-lifecycle', ['decoder_lifecycle.c', decoder_lifecycle_header])
+test('decoder-lifecycle', decoder_lifecycle)
 
 filter_options_header = custom_target('filter-options-functions',
     input: files('../player/command.c'),
