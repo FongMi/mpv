@@ -36,6 +36,10 @@ if win32
     test_utils_files += 'osdep/windows_utils.c'
 endif
 
+if features['android']
+    test_utils_files += 'osdep/android/strnlen.c'
+endif
+
 if features['pthread-debug']
     test_utils_files += 'osdep/threads-posix.c'
 endif
@@ -90,6 +94,15 @@ dvdnav_commands = executable('dvdnav-commands',
     ['dvdnav_commands.c', dvdnav_commands_header])
 test('dvdnav-commands', dvdnav_commands)
 
+if features['lua']
+    lua_test = find_program('luajit', 'lua5.2', 'lua52', 'lua5.1', 'lua51', 'lua',
+                            native: true, required: false)
+    if lua_test.found()
+        test('stats-audio', lua_test,
+             args: [files('stats_audio.lua'), files('../player/lua/stats.lua')])
+    endif
+endif
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',
@@ -115,6 +128,14 @@ swresample = executable('swresample', 'swresample.c', include_directories: incdi
                         dependencies: [libavcodec, libavutil, libswresample, libplacebo],
                         objects: swresample_objects, link_with: [img_utils, test_utils])
 test('swresample', swresample)
+
+aframe_objects = libmpv.extract_objects('audio/aframe.c',
+                                       'audio/chmap_avchannel.c',
+                                       'audio/fmt-conversion.c')
+aframe = executable('aframe', 'aframe.c', include_directories: incdir,
+                    dependencies: [libavutil], objects: aframe_objects,
+                    link_with: test_utils)
+test('aframe', aframe)
 
 json = executable('json', 'json.c', include_directories: [incdir, incdir_public], link_with: test_utils)
 test('json', json)
@@ -245,6 +266,54 @@ if refdir != ''
     endif
 endif
 
+if features['audiotrack']
+    ad_passthrough = executable('ad-passthrough', 'ad_passthrough.c',
+        include_directories: incdir,
+        dependencies: [libavutil, libavcodec, libavformat,
+                      libplacebo.partial_dependency(compile_args: true, includes: true)],
+        objects: aframe_objects,
+        link_with: test_utils,
+        c_args: ['-ffunction-sections', '-fdata-sections'],
+        link_args: ['-Wl,--gc-sections'])
+    test('ad-passthrough', ad_passthrough,
+         args: join_paths(source_root, 'test/ref/passthrough'))
+
+    decoder_passthrough = executable('decoder-passthrough', 'decoder_passthrough.c',
+        include_directories: incdir,
+        dependencies: [libavutil,
+                      libplacebo.partial_dependency(compile_args: true, includes: true)],
+        objects: aframe_objects, link_with: test_utils,
+        c_args: ['-ffunction-sections', '-fdata-sections'],
+        link_args: ['-Wl,--gc-sections'])
+    test('decoder-passthrough', decoder_passthrough)
+
+    # Keep unused driver/core functions discardable when cplugins adds -rdynamic.
+    ao_audiotrack = executable('ao-audiotrack', 'ao_audiotrack.c',
+        '../audio/chmap_sel.c', '../audio/out/ao.c',
+        include_directories: [incdir, include_directories('../include')],
+        dependencies: [libavutil],
+        objects: aframe_objects, link_with: test_utils,
+        c_args: ['-ffunction-sections', '-fdata-sections'],
+        link_args: ['-Wl,--gc-sections', '-Wl,--no-export-dynamic'])
+    test('ao-audiotrack', ao_audiotrack)
+
+    ao_buffer = executable('ao-buffer', 'ao_buffer.c',
+        include_directories: incdir, dependencies: [libavutil],
+        objects: aframe_objects, link_with: test_utils,
+        c_args: ['-ffunction-sections', '-fdata-sections'],
+        link_args: ['-Wl,--gc-sections', '-Wl,--no-export-dynamic'])
+    test('ao-buffer', ao_buffer)
+
+    output_chain = executable('output-chain', 'output_chain.c',
+        include_directories: incdir,
+        dependencies: [libavutil,
+                      libplacebo.partial_dependency(compile_args: true, includes: true)],
+        objects: aframe_objects, link_with: test_utils,
+        c_args: ['-ffunction-sections', '-fdata-sections'],
+        link_args: ['-Wl,--gc-sections'])
+    test('output-chain', output_chain)
+endif
+
 if features['dvdnav']
     dvdnav_test = executable('dvdnav', 'dvdnav.c',
         gnu_symbol_visibility: 'hidden',
@@ -281,3 +350,11 @@ dvd_segment_header = custom_target('dvd-segment-functions',
     command: [python, files('dvd_segments.py'), '--generate', '@OUTPUT@'])
 dvd_segments = executable('dvd-segments', ['dvd_segments.c', dvd_segment_header])
 test('dvd-segments', dvd_segments)
+
+filter_options_header = custom_target('filter-options-functions',
+    input: files('../player/command.c'),
+    output: 'filter_options_functions.h',
+    depend_files: files('vo_android_frame.py'),
+    command: [python, files('filter_options.py'), '--generate', '@OUTPUT@'])
+filter_options = executable('filter-options', ['filter_options.c', filter_options_header])
+test('filter-options', filter_options)

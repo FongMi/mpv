@@ -62,11 +62,7 @@ struct buffer_state {
     bool hw_paused;             // driver->set_pause() was used successfully
 
     int64_t end_time_ns;        // absolute output time of last played sample
-    int64_t queued_time_ns;     // duration of samples that have been queued to
-                                // the device but have not been played.
-                                // This field is only set in ao_set_paused(),
-                                // and is considered as a temporary solution;
-                                // DO NOT USE IT IN OTHER PLACES.
+    int64_t queued_time_ns;     // remaining device time while a pull AO is paused
 
     // "Push" AOs only (AOs with driver->write).
     bool recover_pause;         // non-hw_paused: needs to recover delay
@@ -136,6 +132,9 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
                 continue;
             }
             p->pending = frame.data;
+            // A new audio frame resumes the stream after an EOF marker,
+            // including when returning an entire frame to a packet writer.
+            *eof = false;
         }
 
         if (!data)
@@ -156,9 +155,11 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
     if (!data) {
         if (!p->pending)
             return 0;
-        void **pd = (void *)mp_aframe_get_data_rw(p->pending);
-        if (pd)
-            ao_post_process_data(ao, pd, mp_aframe_get_size(p->pending));
+        if (!af_fmt_is_encoded(ao->format)) {
+            void **pd = (void *)mp_aframe_get_data_rw(p->pending);
+            if (pd)
+                ao_post_process_data(ao, pd, mp_aframe_get_size(p->pending));
+        }
         return 1;
     }
 
@@ -225,6 +226,23 @@ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, b
     mp_mutex_unlock(&p->lock);
 
     return pos;
+}
+
+// Read a padded callback buffer unless playback is paused. A driver that
+// preserves its queue on pause must not enqueue silence during the transition
+// from the core's pause state to the hardware pause.
+bool ao_read_data_unpaused(struct ao *ao, void **data, int samples,
+                           int64_t out_time_ns)
+{
+    struct buffer_state *p = ao->buffer_state;
+    mp_mutex_lock(&p->lock);
+    bool read = !p->paused || ao->stream_silence;
+    if (read) {
+        bool eof;
+        ao_read_data_locked(ao, data, samples, out_time_ns, &eof, true);
+    }
+    mp_mutex_unlock(&p->lock);
+    return read;
 }
 
 // Same as ao_read_data(), but convert data according to *fmt.
@@ -304,9 +322,9 @@ double ao_get_delay(struct ao *ao)
         get_dev_state(ao, &state);
         driver_delay = state.delay;
     } else {
-        int64_t end = p->end_time_ns;
-        int64_t now = mp_time_ns();
-        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(end - now));
+        int64_t queued = p->hw_paused ? p->queued_time_ns
+                                      : p->end_time_ns - mp_time_ns();
+        driver_delay = MPMAX(0, MP_TIME_NS_TO_S(queued));
     }
 
     int64_t pending = mp_async_queue_get_samples(p->queue);
@@ -345,6 +363,7 @@ void ao_reset(struct ao *ao)
     p->playing = false;
     p->recover_pause = false;
     p->hw_paused = false;
+    p->prepause_state = (struct mp_pcm_state){0};
     p->end_time_ns = 0;
 
     mp_mutex_unlock(&p->lock);
@@ -414,6 +433,8 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
                 do_change_state = true;
                 p->streaming = false;
                 is_hw_paused = p->hw_paused = !!ao->driver->set_pause;
+                if (is_hw_paused)
+                    p->queued_time_ns = p->end_time_ns - mp_time_ns();
             }
         }
         wakeup = true;
@@ -427,6 +448,8 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
                 do_change_state = true;
             p->streaming = true;
             is_hw_paused = p->hw_paused;
+            if (is_hw_paused)
+                p->end_time_ns = p->queued_time_ns + mp_time_ns();
             p->hw_paused = false;
         }
         wakeup = true;
@@ -436,20 +459,12 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
     mp_mutex_unlock(&p->lock);
 
     if (do_change_state) {
-        if (is_hw_paused) {
-            if (paused) {
-                ao->driver->set_pause(ao, true);
-                p->queued_time_ns = p->end_time_ns - mp_time_ns();
-            } else {
-                p->end_time_ns = p->queued_time_ns + mp_time_ns();
-                ao->driver->set_pause(ao, false);
-            }
-        } else {
-            if (paused)
-                ao->driver->reset(ao);
-            else
-                ao->driver->start(ao);
-        }
+        if (is_hw_paused)
+            ao->driver->set_pause(ao, paused);
+        else if (paused)
+            ao->driver->reset(ao);
+        else
+            ao->driver->start(ao);
     }
 
     if (wakeup)
@@ -648,7 +663,6 @@ static bool ao_play_data(struct ao *ao)
     int samples = 0;
     bool got_eof = false;
     if (ao->driver->write_frames) {
-        TA_FREEP(&p->pending);
         samples = read_buffer(ao, NULL, 1, &got_eof, false);
         planes = (void **)&p->pending;
     } else {
@@ -676,6 +690,8 @@ static bool ao_play_data(struct ao *ao)
         MP_STATS(ao, "start ao fill");
         if (!ao->driver->write(ao, planes, samples))
             MP_ERR(ao, "Error writing audio to device.\n");
+        if (ao->driver->write_frames)
+            TA_FREEP(&p->pending);
         MP_STATS(ao, "end ao fill");
 
         if (!p->streaming) {
@@ -689,14 +705,20 @@ static bool ao_play_data(struct ao *ao)
     MP_TRACE(ao, "in=%d space=%d(%d) pl=%d, eof=%d\n",
              samples, space, state.free_samples, p->playing, got_eof);
 
-    if (got_eof)
+    if (got_eof) {
+        if (ao->driver->drain)
+            ao->driver->drain(ao);
         goto eof;
+    }
 
     // For ao_drain(), an untimed AO took everything.
     if (ao->untimed && !samples)
         mp_cond_broadcast(&p->wakeup);
 
-    return samples > 0 && (samples < space || ao->untimed);
+    // Frame-based writers report access units, not their duration. Keep
+    // feeding them until they report backpressure instead of waiting a full
+    // polling interval after every (potentially very short) access unit.
+    return samples > 0 && (ao->driver->write_frames || samples < space || ao->untimed);
 
 eof:
     MP_VERBOSE(ao, "audio end or underrun\n");
@@ -728,7 +750,8 @@ static MP_THREAD_VOID ao_thread(void *arg)
             // Wake up again if half of the audio buffer has been played.
             // Since audio could play at a faster or slower pace, wake up twice
             // as often as ideally needed.
-            timeout = MP_TIME_S_TO_NS(ao->device_buffer / (double)ao->samplerate * 0.25);
+            timeout = ao->poll_interval_ns ? ao->poll_interval_ns :
+                MP_TIME_S_TO_NS(ao->device_buffer / (double)ao->samplerate * 0.25);
         }
 
         mp_mutex_unlock(&p->lock);
