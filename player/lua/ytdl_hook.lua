@@ -754,7 +754,7 @@ local function add_single_video(json)
     msg.verbose("format selection: " .. format_info)
     msg.debug("streamurl: " .. streamurl)
 
-    mp.set_property("stream-open-filename", streamurl:gsub("^data:", "data://", 1))
+    mp.set_property("stream-open-filename", streamurl)
 
     -- add subtitles
     if json.requested_subtitles ~= nil then
