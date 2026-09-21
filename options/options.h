@@ -163,6 +163,7 @@ struct mp_bluray_opts {
     char *bluray_device;
     char *keyfile;
     int angle;
+    int playlist_id;
     int min_title_length;
     int region;
     int uo_restriction;
@@ -247,6 +248,7 @@ typedef struct MPOpts {
 
     bool untimed;
     char *stream_dump;
+    bool force_iso;
     bool stop_playback_on_init_failure;
     int loop_times;
     int loop_file;
