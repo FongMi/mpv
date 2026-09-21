@@ -1,0 +1,2 @@
+Add the `edition-list/N/bluray-playlist` sub-property for Blu-ray titles.
+Add `--bluray-playlist` to select a Blu-ray title by its MPLS playlist number.

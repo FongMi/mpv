@@ -4009,6 +4009,11 @@ Disc Devices
     playback on some discs, ``compliant`` obeys the disc fully, and the two
     values in between trade compliance for usability.
 
+``--bluray-playlist=<auto|0-99999>``
+    Select an available Blu-ray title by its MPLS playlist number. An explicit
+    playlist takes precedence over title indices and menu startup. An
+    unavailable playlist is an error. The default is ``auto``.
+
 ``--bluray-min-title-length=<seconds>``
     Ignore Blu-ray titles (playlists) shorter than this when building the
     title list (default: 0, list every title). Discs commonly carry a large
