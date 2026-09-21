@@ -111,6 +111,9 @@ struct mpv_handle {
     struct mp_client_api *clients;
     int64_t id;
 
+    // -- protected by clients->lock
+    bool can_unload_script; // client ID returned by load-script
+
     // -- not thread-safe
     struct mpv_event *cur_event;
     struct mpv_event_property cur_property_event;
@@ -745,9 +748,10 @@ static int append_event(struct mpv_handle *ctx, struct mpv_event event, bool cop
     return 0;
 }
 
-static int send_event(struct mpv_handle *ctx, struct mpv_event *event, bool copy)
+// Called with ctx->lock held.
+static int send_event_locked(struct mpv_handle *ctx, struct mpv_event *event,
+                             bool copy)
 {
-    mp_mutex_lock(&ctx->lock);
     uint64_t mask = 1ULL << event->event_id;
     if (ctx->property_event_masks & mask)
         notify_property_events(ctx, event->event_id);
@@ -763,8 +767,46 @@ static int send_event(struct mpv_handle *ctx, struct mpv_event *event, bool copy
             ctx->choked = true;
         }
     }
+    return r;
+}
+
+static int send_event(struct mpv_handle *ctx, struct mpv_event *event, bool copy)
+{
+    mp_mutex_lock(&ctx->lock);
+    int r = send_event_locked(ctx, event, copy);
     mp_mutex_unlock(&ctx->lock);
     return r;
+}
+
+void mp_client_allow_script_unload(struct MPContext *mpctx, int64_t id)
+{
+    struct mp_client_api *clients = mpctx->clients;
+    mp_mutex_lock(&clients->lock);
+    struct mpv_handle *ctx = find_client_id(clients, id);
+    if (ctx)
+        ctx->can_unload_script = true;
+    mp_mutex_unlock(&clients->lock);
+}
+
+bool mp_client_unload_script(struct MPContext *mpctx, int64_t id)
+{
+    struct mp_client_api *clients = mpctx->clients;
+    bool queued = false;
+    mp_mutex_lock(&clients->lock);
+    struct mpv_handle *ctx = find_client_id(clients, id);
+    if (ctx && ctx->can_unload_script) {
+        mp_mutex_lock(&ctx->lock);
+        // A masked event would otherwise report success without queuing it.
+        struct mpv_event event = {.event_id = MPV_EVENT_SHUTDOWN};
+        if (!ctx->destroying && (ctx->event_mask & (1ULL << event.event_id))) {
+            queued = send_event_locked(ctx, &event, false) == 0;
+            if (queued)
+                ctx->can_unload_script = false;
+        }
+        mp_mutex_unlock(&ctx->lock);
+    }
+    mp_mutex_unlock(&clients->lock);
+    return queued;
 }
 
 // Send a reply; the reply must have been previously reserved with

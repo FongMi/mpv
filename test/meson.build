@@ -327,6 +327,15 @@ if get_option('libmpv')
                      include_directories: incdir, dependencies: libmpv_dep)
     test('libmpv-test-options', exe, suite: 'libmpv')
 
+    script_args = []
+    if features['cplugins']
+        script_args += shared_module('unload-script', 'unload_script.c',
+                                     include_directories: incdir_public)
+    endif
+    exe = executable('libmpv-test-unload-script', 'libmpv_test_unload_script.c',
+                     include_directories: incdir, dependencies: libmpv_dep)
+    test('libmpv-test-unload-script', exe, args: script_args, suite: 'libmpv')
+
     exe = executable('libmpv-test-aes-ctr', 'libmpv_test_aes_ctr.c',
                      include_directories: incdir,
                      dependencies: [libmpv_dep, libavutil])
