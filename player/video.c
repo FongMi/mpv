@@ -20,6 +20,10 @@
 #include <inttypes.h>
 #include <math.h>
 #include <assert.h>
+#include <string.h>
+
+#include <libavcodec/codec_par.h>
+#include <libavutil/pixfmt.h>
 
 #include "mpv_talloc.h"
 
@@ -40,6 +44,7 @@
 #include "video/hwdec.h"
 #include "filters/f_decoder_wrapper.h"
 #include "filters/f_enhancement_pair.h"
+#include "video/out/gpu/video.h"
 #include "video/out/vo.h"
 
 #include "core.h"
@@ -267,10 +272,61 @@ void reinit_video_decoder(struct MPContext *mpctx)
     reset_video_state(mpctx);
 }
 
+#if HAVE_ANDROID
+static bool should_prefer_android_hdr_output(struct MPContext *mpctx,
+                                             struct track *track)
+{
+    // An explicit target transfer is the output policy. With colorspace hints
+    // disabled, keep the default SDR surface. Otherwise infer from the source.
+    int target_trc = mpctx->opts->gl_video_opts->target_trc;
+    if (target_trc != PL_COLOR_TRC_UNKNOWN)
+        return pl_color_transfer_is_hdr(target_trc);
+    if (mpctx->opts->gl_video_opts->target_hint == GL_TARGET_HINT_OFF)
+        return false;
+
+    if (!track || !track->stream || !track->stream->codec)
+        return false;
+
+    struct mp_codec_params *codec = track->stream->codec;
+    if (codec->dovi || pl_color_transfer_is_hdr(codec->color.transfer))
+        return true;
+
+    // Lavf can keep stream-level PQ/HLG only in AVCodecParameters until the
+    // decoder produces its first frame. EGL output depth is chosen before then.
+    const AVCodecParameters *avp = codec->lav_codecpar;
+    if (avp && (avp->color_trc == AVCOL_TRC_SMPTE2084 ||
+                avp->color_trc == AVCOL_TRC_ARIB_STD_B67))
+        return true;
+
+    // An unspecified stream transfer does not establish SDR. Keep enough
+    // output precision for HDR discovered in decoded frames; the frame hint
+    // still selects the actual surface colorspace.
+    return codec->color.transfer == PL_COLOR_TRC_UNKNOWN &&
+           (!avp || avp->color_trc == AVCOL_TRC_UNSPECIFIED);
+}
+
+static bool is_android_opengl_output_active(struct MPContext *mpctx)
+{
+    return mpctx->video_out && mpctx->video_out->context_name &&
+           strcmp(mpctx->video_out->context_name, "android") == 0;
+}
+#endif
+
 // (track=NULL creates a blank chain, used for lavfi-complex)
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
 {
     mp_assert(!mpctx->vo_chain);
+
+    bool replace_video_out = false;
+    bool prefer_hdr_output = false;
+#if HAVE_ANDROID
+    prefer_hdr_output = should_prefer_android_hdr_output(mpctx, track);
+    replace_video_out |=
+        is_android_opengl_output_active(mpctx) &&
+        mpctx->video_out->extra.prefer_hdr_output != prefer_hdr_output;
+#endif
+    if (replace_video_out)
+        uninit_video_out(mpctx);
 
     if (!mpctx->video_out) {
         struct vo_extra ex = {
@@ -279,6 +335,7 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
             .encode_lavc_ctx = mpctx->encode_lavc_ctx,
             .wakeup_cb = mp_wakeup_core_cb,
             .wakeup_ctx = mpctx,
+            .prefer_hdr_output = prefer_hdr_output,
         };
         mpctx->video_out = init_best_video_out(mpctx->global, &ex);
         if (!mpctx->video_out) {
