@@ -252,6 +252,34 @@ android_osd = executable('android-osd-contracts', android_osd_source,
                          dependencies: libm)
 test('android-osd-contracts', android_osd)
 
+image_subs_functions = custom_target('image-subs-functions',
+    input: files('../sub/sd_lavc.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'image_subs_functions.h',
+    command: [python, files('image_subs.py'), '--generate', '@OUTPUT@'])
+image_subs = executable('image-subs', ['image_subs.c', image_subs_functions],
+                        dependencies: libm)
+test('image-subs', image_subs)
+
+subtitle_offset_functions = custom_target('subtitle-offset-functions',
+    input: files('../sub/img_convert.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'subtitle_offset_functions.h',
+    command: [python, files('subtitle_offset.py'), '--generate', '@OUTPUT@'])
+subtitle_offset = executable('subtitle-offset',
+    ['subtitle_offset.c', subtitle_offset_functions], dependencies: libm)
+test('subtitle-offset', subtitle_offset)
+
+ass_color_functions = custom_target('ass-color-functions',
+    input: files('../sub/osd.h', '../sub/packer.c', '../sub/sd_ass.c',
+                 '../sub/img_convert.c', '../video/csputils.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: ['ass_color_functions.h', 'ass_color_types.h'],
+    command: [python, files('ass_color.py'), '--generate', '@OUTPUT0@'])
+ass_color = executable('ass-color', ['ass_color.c', ass_color_functions],
+                       dependencies: libm)
+test('ass-color', ass_color)
+
 android_frame_functions = custom_target('android-frame-contracts-functions',
     input: files('../video/out/vo.c', '../player/playloop.c'),
     output: 'vo_android_frame_functions.h',
