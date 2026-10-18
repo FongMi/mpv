@@ -82,7 +82,11 @@ static bool xlib_init(struct ra_ctx *ctx)
     };
 
     VkInstance inst = vk->vkinst->instance;
-    VkResult res = vkCreateXlibSurfaceKHR(inst, &xinfo, NULL, &vk->surface);
+    PFN_vkCreateXlibSurfaceKHR create_surface = (PFN_vkCreateXlibSurfaceKHR)
+        vk->vkinst->get_proc_addr(inst, "vkCreateXlibSurfaceKHR");
+    if (!create_surface)
+        goto error;
+    VkResult res = create_surface(inst, &xinfo, NULL, &vk->surface);
     if (res != VK_SUCCESS) {
         MP_MSG(ctx, msgl, "Failed creating Xlib surface\n");
         goto error;

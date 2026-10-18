@@ -52,8 +52,32 @@ struct mode_selector {
  */
 static bool walk_display_properties(struct mp_log *log,
                                     int msgl_err,
+                                    pl_vk_inst inst,
                                     VkPhysicalDevice device,
-                                    struct mode_selector *selector) {
+                                    struct mode_selector *selector)
+{
+    PFN_vkGetPhysicalDeviceProperties get_properties =
+        (PFN_vkGetPhysicalDeviceProperties)inst->get_proc_addr(
+            inst->instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceDisplayPropertiesKHR get_displays =
+        (PFN_vkGetPhysicalDeviceDisplayPropertiesKHR)inst->get_proc_addr(
+            inst->instance, "vkGetPhysicalDeviceDisplayPropertiesKHR");
+    PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR get_planes =
+        (PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR)inst->get_proc_addr(
+            inst->instance, "vkGetPhysicalDeviceDisplayPlanePropertiesKHR");
+    PFN_vkGetDisplayPlaneSupportedDisplaysKHR get_plane_displays =
+        (PFN_vkGetDisplayPlaneSupportedDisplaysKHR)inst->get_proc_addr(
+            inst->instance, "vkGetDisplayPlaneSupportedDisplaysKHR");
+    PFN_vkGetDisplayModePropertiesKHR get_modes =
+        (PFN_vkGetDisplayModePropertiesKHR)inst->get_proc_addr(
+            inst->instance, "vkGetDisplayModePropertiesKHR");
+    if (!get_properties || !get_displays || !get_planes ||
+        !get_plane_displays || !get_modes)
+    {
+        mp_msg(log, msgl_err, "Failed to load Vulkan display functions\n");
+        return false;
+    }
+
     bool ret = false;
     VkResult res;
 
@@ -63,14 +87,14 @@ static bool walk_display_properties(struct mp_log *log,
     void *tmp = talloc_new(NULL);
 
     VkPhysicalDeviceProperties prop;
-    vkGetPhysicalDeviceProperties(device, &prop);
+    get_properties(device, &prop);
     mp_msg(log, msgl_info, "  '%s' (GPU ID %x:%x)\n", prop.deviceName,
            (unsigned)prop.vendorID, (unsigned)prop.deviceID);
 
     // Count displays. This must be done before enumerating planes with the
     // Intel driver, or it will not enumerate any planes. WTF.
     int num_displays = 0;
-    vkGetPhysicalDeviceDisplayPropertiesKHR(device, &num_displays, NULL);
+    get_displays(device, &num_displays, NULL);
     if (!num_displays) {
         mp_msg(log, msgl_info, "    No available displays for device.\n");
         goto done;
@@ -83,7 +107,7 @@ static bool walk_display_properties(struct mp_log *log,
 
     // Enumerate Planes
     int num_planes = 0;
-    vkGetPhysicalDeviceDisplayPlanePropertiesKHR(device, &num_planes, NULL);
+    get_planes(device, &num_planes, NULL);
     if (!num_planes) {
         mp_msg(log, msgl_info, "    No available planes for device.\n");
         goto done;
@@ -96,7 +120,7 @@ static bool walk_display_properties(struct mp_log *log,
 
     VkDisplayPlanePropertiesKHR *planes =
         talloc_array(tmp, VkDisplayPlanePropertiesKHR, num_planes);
-    res = vkGetPhysicalDeviceDisplayPlanePropertiesKHR(device, &num_planes,
+    res = get_planes(device, &num_planes,
                                                        planes);
     if (res != VK_SUCCESS) {
         mp_msg(log, msgl_err, "    Failed enumerating planes\n");
@@ -108,7 +132,7 @@ static bool walk_display_properties(struct mp_log *log,
         talloc_zero_array(tmp, VkDisplayKHR *, num_planes);
     for (int j = 0; j < num_planes; j++) {
         int num_displays_for_plane = 0;
-        vkGetDisplayPlaneSupportedDisplaysKHR(device, j,
+        get_plane_displays(device, j,
                                               &num_displays_for_plane, NULL);
         if (!num_displays_for_plane)
             continue;
@@ -117,7 +141,7 @@ static bool walk_display_properties(struct mp_log *log,
         VkDisplayKHR *displays =
             talloc_zero_array(planes_to_displays, VkDisplayKHR,
                               num_displays_for_plane + 1);
-        res = vkGetDisplayPlaneSupportedDisplaysKHR(device, j,
+        res = get_plane_displays(device, j,
                                                     &num_displays_for_plane,
                                                     displays);
         if (res != VK_SUCCESS) {
@@ -130,7 +154,7 @@ static bool walk_display_properties(struct mp_log *log,
     // Enumerate Displays and Modes
     VkDisplayPropertiesKHR *props =
         talloc_array(tmp, VkDisplayPropertiesKHR, num_displays);
-    res = vkGetPhysicalDeviceDisplayPropertiesKHR(device, &num_displays, props);
+    res = get_displays(device, &num_displays, props);
     if (res != VK_SUCCESS) {
         mp_msg(log, msgl_err, "    Failed enumerating display properties\n");
         goto done;
@@ -151,7 +175,7 @@ static bool walk_display_properties(struct mp_log *log,
         mp_msg(log, msgl_info, "    Modes:\n");
 
         int num_modes = 0;
-        vkGetDisplayModePropertiesKHR(device, display, &num_modes, NULL);
+        get_modes(device, display, &num_modes, NULL);
         if (!num_modes) {
             mp_msg(log, msgl_info, "      No available modes for display.\n");
             continue;
@@ -164,7 +188,7 @@ static bool walk_display_properties(struct mp_log *log,
 
         VkDisplayModePropertiesKHR *modes =
             talloc_array(tmp, VkDisplayModePropertiesKHR, num_modes);
-        res = vkGetDisplayModePropertiesKHR(device, display, &num_modes, modes);
+        res = get_modes(device, display, &num_modes, modes);
         if (res != VK_SUCCESS) {
             mp_msg(log, msgl_err, "      Failed enumerating display modes\n");
             continue;
@@ -219,33 +243,41 @@ static int print_display_info(struct mp_log *log, const struct m_option *opt,
                               struct bstr name)
 {
     void *ta_ctx = talloc_new(NULL);
-    pl_log pllog = mppl_log_create(ta_ctx, log);
-    if (!pllog)
+    struct mpvk_ctx vk = {0};
+    vk.pllog = mppl_log_create(ta_ctx, log);
+    if (!vk.pllog)
         goto done;
 
     // Create a dummy instance to list the resources
-    mppl_log_set_probing(pllog, true);
-    pl_vk_inst inst = pl_vk_inst_create(pllog, pl_vk_inst_params(
+    mppl_log_set_probing(vk.pllog, true);
+    bool created = mpvk_create_instance(&vk, pl_vk_inst_params(
         .extensions = (const char *[]){
             VK_KHR_DISPLAY_EXTENSION_NAME,
         },
         .num_extensions = 1,
     ));
-    mppl_log_set_probing(pllog, false);
-    if (!inst) {
+    mppl_log_set_probing(vk.pllog, false);
+    if (!created) {
         mp_warn(log, "Unable to create Vulkan instance.\n");
         goto done;
     }
 
+    pl_vk_inst inst = vk.vkinst;
+    PFN_vkEnumeratePhysicalDevices enumerate_devices =
+        (PFN_vkEnumeratePhysicalDevices)inst->get_proc_addr(
+            inst->instance, "vkEnumeratePhysicalDevices");
+    if (!enumerate_devices)
+        goto done;
+
     uint32_t num_devices = 0;
-    VkResult res = vkEnumeratePhysicalDevices(inst->instance, &num_devices, NULL);
+    VkResult res = enumerate_devices(inst->instance, &num_devices, NULL);
     if (res != VK_SUCCESS || !num_devices) {
         mp_info(log, "No Vulkan devices detected.\n");
         goto done;
     }
 
     VkPhysicalDevice *devices = talloc_array(ta_ctx, VkPhysicalDevice, num_devices);
-    res = vkEnumeratePhysicalDevices(inst->instance, &num_devices, devices);
+    res = enumerate_devices(inst->instance, &num_devices, devices);
     if (res != VK_SUCCESS) {
         mp_warn(log, "Failed enumerating physical devices.\n");
         goto done;
@@ -253,12 +285,11 @@ static int print_display_info(struct mp_log *log, const struct m_option *opt,
 
     mp_info(log, "Vulkan Devices:\n");
     for (int i = 0; i < num_devices; i++) {
-        walk_display_properties(log, MSGL_WARN, devices[i], NULL);
+        walk_display_properties(log, MSGL_WARN, inst, devices[i], NULL);
     }
 
 done:
-    pl_vk_inst_destroy(&inst);
-    pl_log_destroy(&pllog);
+    mpvk_uninit(&vk);
     talloc_free(ta_ctx);
     return M_OPT_EXIT;
 }
@@ -392,6 +423,7 @@ static bool display_init(struct ra_ctx *ctx)
     char *device_name = ra_vk_ctx_get_device_name(ctx);
     struct pl_vulkan_device_params vulkan_params = {
         .instance = vk->vkinst->instance,
+        .get_proc_addr = vk->vkinst->get_proc_addr,
         .device_name = device_name,
     };
     VkPhysicalDevice device = pl_vulkan_choose_device(vk->pllog, &vulkan_params);
@@ -409,7 +441,12 @@ static bool display_init(struct ra_ctx *ctx)
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR,
             .pNext = &pci_props,
         };
-        vkGetPhysicalDeviceProperties2(device, &props);
+        PFN_vkGetPhysicalDeviceProperties2 get_properties =
+            (PFN_vkGetPhysicalDeviceProperties2)vk->vkinst->get_proc_addr(
+                vk->vkinst->instance, "vkGetPhysicalDeviceProperties2");
+        if (!get_properties)
+            goto error;
+        get_properties(device, &props);
 
         if (!drm_setup(ctx, display_idx, &pci_props))
             MP_WARN(ctx, "Failed to set up DRM.\n");
@@ -421,7 +458,7 @@ static bool display_init(struct ra_ctx *ctx)
         .plane_idx = plane_idx,
 
     };
-    if (!walk_display_properties(ctx->log, msgl, device, &selector))
+    if (!walk_display_properties(ctx->log, msgl, vk->vkinst, device, &selector))
         goto error;
     mode = selector.out_mode_props;
 
@@ -434,8 +471,13 @@ static bool display_init(struct ra_ctx *ctx)
         .alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
     };
 
-    res = vkCreateDisplayPlaneSurfaceKHR(vk->vkinst->instance, &xinfo, NULL,
-                                         &vk->surface);
+    VkInstance inst = vk->vkinst->instance;
+    PFN_vkCreateDisplayPlaneSurfaceKHR create_surface =
+        (PFN_vkCreateDisplayPlaneSurfaceKHR)vk->vkinst->get_proc_addr(
+            inst, "vkCreateDisplayPlaneSurfaceKHR");
+    if (!create_surface)
+        goto error;
+    res = create_surface(inst, &xinfo, NULL, &vk->surface);
     if (res != VK_SUCCESS) {
         MP_MSG(ctx, msgl, "Failed creating Display surface\n");
         goto error;

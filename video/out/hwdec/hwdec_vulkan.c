@@ -82,6 +82,10 @@ static int vulkan_init(struct ra_hwdec *hw)
     uint32_t num_qf = 0;
     VkQueueFamilyProperties2 *qf = NULL;
     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
+    if (!get_qf_props) {
+        MP_MSG(hw, level, "Failed to load Vulkan queue properties function\n");
+        goto error;
+    }
     get_qf_props(vk->vulkan->phys_device, &num_qf, NULL);
     if (!num_qf)
         goto error;

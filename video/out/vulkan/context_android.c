@@ -43,9 +43,18 @@ static VkSurfaceKHR android_create_surface(struct ra_ctx *ctx,
          .window = native_window,
     };
 
+    VkInstance inst = vk->vkinst->instance;
+    PFN_vkCreateAndroidSurfaceKHR create_surface = (PFN_vkCreateAndroidSurfaceKHR)
+        vk->vkinst->get_proc_addr(inst, "vkCreateAndroidSurfaceKHR");
+    if (!create_surface ||
+        !vk->vkinst->get_proc_addr(inst, "vkDestroySurfaceKHR"))
+    {
+        MP_MSG(ctx, msgl, "Failed to load Android Vulkan surface functions\n");
+        return VK_NULL_HANDLE;
+    }
+
     VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkResult res = vkCreateAndroidSurfaceKHR(vk->vkinst->instance, &info,
-                                             NULL, &surface);
+    VkResult res = create_surface(inst, &info, NULL, &surface);
     if (res != VK_SUCCESS) {
         MP_MSG(ctx, msgl, "Failed creating Android surface\n");
         return VK_NULL_HANDLE;
@@ -153,7 +162,7 @@ static bool android_update_window(struct ra_ctx *ctx)
         goto fail;
 
     if (!ra_vk_ctx_replace_surface(ctx, surface, VK_PRESENT_MODE_FIFO_KHR)) {
-        vkDestroySurfaceKHR(vk->vkinst->instance, surface, NULL);
+        mpvk_destroy_surface(vk, surface);
         goto fail;
     }
 

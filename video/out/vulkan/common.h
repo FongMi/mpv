@@ -32,6 +32,9 @@
 struct mpvk_ctx {
     pl_log pllog;
     pl_vk_inst vkinst;
+#if HAVE_ANDROID
+    void *loader;
+#endif
     const char *const *inst_extensions;
     int num_inst_extensions;
     pl_vulkan vulkan;
