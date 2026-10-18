@@ -1398,7 +1398,15 @@ if features['vulkan']
                        prefix: '#include <libplacebo/vulkan.h>',
                        dependencies: [libplacebo, vulkan])
     )
-    dependencies += vulkan
+    if features['android']
+        if cc.has_header_symbol('libplacebo/config.h', 'PL_HAVE_VK_PROC_ADDR',
+                                dependencies: libplacebo)
+            error('Android Vulkan requires libplacebo built with -Dvk-proc-addr=disabled')
+        endif
+        dependencies += vulkan.partial_dependency(includes: true, compile_args: true)
+    else
+        dependencies += vulkan
+    endif
     sources += files('video/out/hwdec/hwdec_vulkan.c',
                      'video/out/vulkan/context.c',
                      'video/out/vulkan/utils.c',

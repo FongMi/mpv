@@ -108,7 +108,11 @@ static bool wayland_vk_init(struct ra_ctx *ctx)
     };
 
     VkInstance inst = vk->vkinst->instance;
-    VkResult res = vkCreateWaylandSurfaceKHR(inst, &wlinfo, NULL, &vk->surface);
+    PFN_vkCreateWaylandSurfaceKHR create_surface = (PFN_vkCreateWaylandSurfaceKHR)
+        vk->vkinst->get_proc_addr(inst, "vkCreateWaylandSurfaceKHR");
+    if (!create_surface)
+        goto error;
+    VkResult res = create_surface(inst, &wlinfo, NULL, &vk->surface);
     if (res != VK_SUCCESS) {
         MP_MSG(ctx, msgl, "Failed creating Wayland surface\n");
         goto error;
