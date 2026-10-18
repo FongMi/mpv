@@ -1,6 +1,30 @@
 #include "video/out/placebo/utils.h"
 #include "utils.h"
 
+#if HAVE_ANDROID
+#include <dlfcn.h>
+#endif
+
+bool mpvk_create_instance(struct mpvk_ctx *vk, const struct pl_vk_inst_params *params)
+{
+#if HAVE_ANDROID
+    struct pl_vk_inst_params local = *params;
+    if (!local.get_proc_addr) {
+        // API 23 can load libmpv even when the system has no Vulkan loader.
+        vk->loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!vk->loader)
+            return false;
+        local.get_proc_addr = (PFN_vkGetInstanceProcAddr)
+            dlsym(vk->loader, "vkGetInstanceProcAddr");
+        if (!local.get_proc_addr)
+            return false;
+    }
+    params = &local;
+#endif
+    vk->vkinst = pl_vk_inst_create(vk->pllog, params);
+    return vk->vkinst != NULL;
+}
+
 bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext)
 {
     vk->pllog = mppl_log_create(ctx, ctx->vo->log);
@@ -13,14 +37,14 @@ bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext)
     };
 
     mppl_log_set_probing(vk->pllog, true);
-    vk->vkinst = pl_vk_inst_create(vk->pllog, &(struct pl_vk_inst_params) {
+    bool created = mpvk_create_instance(vk, &(struct pl_vk_inst_params) {
         .debug = ctx->opts.debug,
         .debug_extra = ctx->opts.debug,
         .extensions = exts,
         .num_extensions = MP_ARRAY_SIZE(exts),
     });
     mppl_log_set_probing(vk->pllog, false);
-    if (!vk->vkinst)
+    if (!created)
         goto error;
 
     vk->inst_extensions = vk->vkinst->extensions;
@@ -32,19 +56,29 @@ error:
     return false;
 }
 
+void mpvk_destroy_surface(struct mpvk_ctx *vk, VkSurfaceKHR surface)
+{
+    if (!surface)
+        return;
+
+    mp_assert(vk->vkinst && vk->vkinst->get_proc_addr);
+    PFN_vkDestroySurfaceKHR destroy_surface = (PFN_vkDestroySurfaceKHR)
+        vk->vkinst->get_proc_addr(vk->vkinst->instance, "vkDestroySurfaceKHR");
+    if (destroy_surface)
+        destroy_surface(vk->vkinst->instance, surface, NULL);
+}
+
 void mpvk_uninit(struct mpvk_ctx *vk)
 {
-    if (vk->surface) {
-        mp_assert(vk->vkinst);
-        mp_assert(vk->vkinst->get_proc_addr);
-        PFN_vkDestroySurfaceKHR pDestroySurfaceKHR = (PFN_vkDestroySurfaceKHR)
-            vk->vkinst->get_proc_addr(vk->vkinst->instance, "vkDestroySurfaceKHR");
-        if (pDestroySurfaceKHR)
-            pDestroySurfaceKHR(vk->vkinst->instance, vk->surface, NULL);
-        vk->surface = VK_NULL_HANDLE;
-    }
-
+    mpvk_destroy_surface(vk, vk->surface);
+    vk->surface = VK_NULL_HANDLE;
     TA_FREEP(&vk->extra_queues);
     pl_vk_inst_destroy(&vk->vkinst);
+#if HAVE_ANDROID
+    if (vk->loader) {
+        dlclose(vk->loader);
+        vk->loader = NULL;
+    }
+#endif
     pl_log_destroy(&vk->pllog);
 }

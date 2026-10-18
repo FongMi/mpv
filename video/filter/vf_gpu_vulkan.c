@@ -52,7 +52,6 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
                                                      struct mp_log *log)
 {
     struct offscreen_ctx *ctx = talloc(NULL, struct offscreen_ctx);
-    talloc_set_destructor(ctx, vk_ctx_destroy);
     *ctx = (struct offscreen_ctx){
         .log = log,
     };
@@ -70,9 +69,9 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
     struct ra_ctx_opts *ctx_opts = mp_get_config_group(ctx, global, &ra_ctx_conf);
     pl_vk_params.debug = ctx_opts->debug;
     mppl_log_set_probing(vk->pllog, true);
-    vk->vkinst = pl_vk_inst_create(vk->pllog, &pl_vk_params);
+    bool created = mpvk_create_instance(vk, &pl_vk_params);
     mppl_log_set_probing(vk->pllog, false);
-    if (!vk->vkinst)
+    if (!created)
         goto error;
 
     struct vulkan_opts *vk_opts = mp_get_config_group(ctx, global, &vulkan_conf);
@@ -96,6 +95,7 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
 
     ctx->ra = ractx->ra;
     ctx->priv = vkctx;
+    talloc_set_destructor(ctx, vk_ctx_destroy);
 
     talloc_free(ctx_opts);
     talloc_free(vk_opts);
