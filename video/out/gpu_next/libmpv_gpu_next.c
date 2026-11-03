@@ -48,6 +48,8 @@ static int init(struct render_backend *ctx, mpv_render_param *params)
         return probing ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_UNSUPPORTED;
 
     p->renderer = mppl_video_init(ctx->log, ctx->global, p->gpu_ctx);
+    if (!p->renderer)
+        return MPV_ERROR_VO_INIT_FAILED;
 
     ctx->hwdec_devs = hwdec_devices_create();
     mppl_video_init_hwdecs(p->renderer, ctx->hwdec_devs, true);
