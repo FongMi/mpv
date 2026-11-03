@@ -617,11 +617,6 @@ static bool create_output_image(struct aimagereader_vk_convert *p,
                                 const uint32_t *queue_families,
                                 int num_queue_families)
 {
-    const VkImageUsageFlags usage =
-        VK_IMAGE_USAGE_SAMPLED_BIT |
-        (p->backend == CONVERSION_BACKEND_COMPUTE
-            ? VK_IMAGE_USAGE_STORAGE_BIT
-            : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -631,7 +626,10 @@ static bool create_output_image(struct aimagereader_vk_convert *p,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = usage,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                 (p->backend == CONVERSION_BACKEND_COMPUTE
+                  ? VK_IMAGE_USAGE_STORAGE_BIT
+                  : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
         .sharingMode = num_queue_families > 1
             ? VK_SHARING_MODE_CONCURRENT
             : VK_SHARING_MODE_EXCLUSIVE,
@@ -641,6 +639,18 @@ static bool create_output_image(struct aimagereader_vk_convert *p,
             num_queue_families > 1 ? queue_families : NULL,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
+    // A transfer-capable conversion output can be snapshotted bit for bit.
+    VkImageUsageFlags copy_usage = image_info.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageFormatProperties copy_props;
+    if (vkGetPhysicalDeviceImageFormatProperties(
+            p->vk->phys_device, image_info.format, image_info.imageType,
+            image_info.tiling, copy_usage, image_info.flags, &copy_props) == VK_SUCCESS &&
+        image_info.extent.width <= copy_props.maxExtent.width &&
+        image_info.extent.height <= copy_props.maxExtent.height)
+    {
+        image_info.usage = copy_usage;
+    }
+
     if (!vk_success(p, vkCreateImage(p->device, &image_info, NULL,
                                      &output->image),
                     "creating conversion output image"))
@@ -689,7 +699,7 @@ static bool create_output_image(struct aimagereader_vk_convert *p,
         .width = p->source.output_width,
         .height = p->source.output_height,
         .format = p->output_format,
-        .usage = usage,
+        .usage = image_info.usage,
     ));
     if (!output->pltex) {
         mp_err(p->log, "libplacebo cannot wrap conversion output format %d\n",
