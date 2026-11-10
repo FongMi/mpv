@@ -77,6 +77,33 @@ img_utils = static_library('img-utils', 'img_utils.c', include_directories: incd
                            dependencies: [libavcodec, libplacebo], objects: img_utils_objects)
 
 # The actual tests.
+player_video_functions = custom_target('player-video-functions',
+    input: files('../player/video.c', '../player/core.h'),
+    output: 'player_video_functions.h',
+    depend_files: files('vo_android_frame.py'),
+    command: [python, files('player_video.py'), '--source', '@INPUT0@',
+              '--header', '@INPUT1@', '--generate', '@OUTPUT@'])
+player_video = executable('player-video', ['player_video.c', player_video_functions],
+                         include_directories: incdir, link_with: test_utils,
+                         dependencies: test_utils_deps)
+test('player-video', player_video)
+
+vo_vsync_functions = custom_target('vo-vsync-functions',
+    input: files('../video/out/vo.c', '../video/out/vo.h'),
+    output: ['vo_vsync_functions.h', 'vo_vsync_types.h'],
+    depend_files: files('vo_android_frame.py'),
+    command: [python, files('vo_vsync.py'), '--source', '@INPUT0@',
+              '--header', '@INPUT1@', '--generate', '@OUTPUT0@'])
+vo_vsync = executable('vo-vsync', ['vo_vsync.c', vo_vsync_functions],
+                      include_directories: incdir, dependencies: libm)
+test('vo-vsync', vo_vsync)
+
+if features['vulkan']
+    vulkan_present = executable('vulkan-present', 'vulkan_present.c',
+                                include_directories: incdir)
+    test('vulkan-present', vulkan_present)
+endif
+
 disc_still_header = custom_target('disc-still-functions',
     input: files('../demux/demux_disc.c', '../stream/stream_bluray.c', '../player/discnav.c'),
     depend_files: files('vo_android_frame.py'),
@@ -288,11 +315,11 @@ ass_color = executable('ass-color', ['ass_color.c', ass_color_functions],
 test('ass-color', ass_color)
 
 android_frame_functions = custom_target('android-frame-contracts-functions',
-    input: files('../video/out/vo.c', '../player/playloop.c'),
-    output: 'vo_android_frame_functions.h',
-    command: [python, files('vo_android_frame.py'), '--generate', '@OUTPUT@'])
+    input: files('../video/out/vo.c', '../video/out/vo.h', '../player/playloop.c'),
+    output: ['vo_android_frame_functions.h', 'vo_android_frame_types.h'],
+    command: [python, files('vo_android_frame.py'), '--generate', '@OUTPUT0@'])
 android_frame = executable('android-frame-contracts',
-                          ['vo_android_frame.c', android_frame_functions])
+    ['vo_android_frame.c', android_frame_functions], dependencies: libm)
 test('android-frame-contracts', android_frame)
 
 json = executable('json', 'json.c', include_directories: [incdir, incdir_public], link_with: test_utils)
