@@ -95,6 +95,7 @@ struct image {
     int w, h; // logical size (after transformation)
     struct gl_transform transform; // rendering transformation
     int padding; // number of leading padding components (e.g. 2 = rg is padding)
+    int valid_w, valid_h; // untransformed bounds of an external OES image
 };
 
 // A named image, for user scripting purposes
@@ -273,6 +274,7 @@ struct gl_video {
     struct ra_hwdec_mapper *hwdec_mapper;
     struct ra_hwdec *hwdec_overlay;
     bool hwdec_active;
+    bool hwdec_deferred;
 
     bool dsi_warned;
     bool broken_frame; // temporary error state
@@ -934,6 +936,18 @@ static enum plane_type merge_plane_types(enum plane_type a, enum plane_type b)
     return a;
 }
 
+static struct gl_transform hwdec_texture_transform(
+    const struct mp_image_params *params, int w, int h)
+{
+    struct mp_rect crop = mp_image_crop_valid(params)
+        ? params->crop : (struct mp_rect) {0, 0, params->w, params->h};
+    return (struct gl_transform) {
+        .m = {{(float)mp_rect_w(crop) / w, 0},
+              {0, (float)mp_rect_h(crop) / h}},
+        .t = {crop.x0, crop.y0},
+    };
+}
+
 // Places a video_image's image textures + associated metadata into img[]. The
 // number of textures is equal to p->plane_count. Any necessary plane offsets
 // are stored in off. (e.g. chroma position)
@@ -1008,16 +1022,27 @@ static void pass_get_images(struct gl_video *p, struct video_image *vimg,
         for (int i = 0; i < 4; i++)
             img[n].components += !!p->ra_format.components[n][i];
 
-        // The direct pass samples the visible plane, not allocation padding.
-        if (p->dumb_mode) {
+        // The direct pass and MediaCodec external textures use the visible plane.
+        bool external = t->tex->params.external_oes && !p->hwdec_deferred;
+        if (p->dumb_mode || external) {
             int cw = type == PLANE_CHROMA ? p->ra_format.chroma_w : 1;
             int ch = type == PLANE_CHROMA ? p->ra_format.chroma_h : 1;
             img[n].w = chroma_upsize(w, cw) / cw;
             img[n].h = chroma_upsize(h, ch) / ch;
         }
+        if (external &&
+            (img[n].w < t->tex->params.w || img[n].h < t->tex->params.h))
+        {
+            img[n].valid_w = img[n].w;
+            img[n].valid_h = img[n].h;
+        }
 
         get_transform(img[n].w, img[n].h, p->image_params.rotate, t->flipped,
                       &img[n].transform);
+        if (p->hwdec_deferred) {
+            gl_transform_trans(hwdec_texture_transform(
+                &p->hwdec_mapper->dst_params, w, h), &img[n].transform);
+        }
         if (p->image_params.rotate % 180 == 90)
             MPSWAP(int, img[n].w, img[n].h);
 
@@ -1069,27 +1094,16 @@ static int find_comp(struct ra_imgfmt_desc *desc, int component)
     return -1;
 }
 
-static void init_video(struct gl_video *p)
+static void init_video_format(struct gl_video *p)
 {
     p->use_integer_conversion = false;
 
-    struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, p->image_params.imgfmt);
-    if (hwdec) {
-        if (hwdec->driver->overlay_frame) {
-            MP_WARN(p, "Using HW-overlay mode. No GL filtering is performed "
-                       "on the video!\n");
-            p->hwdec_overlay = hwdec;
-        } else {
-            p->hwdec_mapper = ra_hwdec_mapper_create(hwdec, &p->image_params);
-            if (!p->hwdec_mapper)
-                MP_ERR(p, "Initializing texture for hardware decoding failed.\n");
-        }
-        if (p->hwdec_mapper)
-            p->image_params = p->hwdec_mapper->dst_params;
-        const char **exts = hwdec->glsl_extensions;
-        for (int n = 0; exts && exts[n]; n++)
-            gl_sc_enable_extension(p->sc, (char *)exts[n]);
-        p->hwdec_active = true;
+    if (p->hwdec_mapper)
+        p->image_params = p->hwdec_mapper->dst_params;
+    if (p->hwdec_deferred) {
+        p->image_params.w = p->real_image_params.w;
+        p->image_params.h = p->real_image_params.h;
+        p->image_params.crop = p->real_image_params.crop;
     }
 
     p->ra_format = (struct ra_imgfmt_desc){0};
@@ -1162,6 +1176,29 @@ static void init_video(struct gl_video *p)
     check_gl_features(p);
 
     gl_video_setup_hooks(p);
+}
+
+static void init_video(struct gl_video *p)
+{
+    struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, p->image_params.imgfmt);
+    if (hwdec) {
+        if (hwdec->driver->overlay_frame) {
+            MP_WARN(p, "Using HW-overlay mode. No GL filtering is performed "
+                       "on the video!\n");
+            p->hwdec_overlay = hwdec;
+        } else {
+            p->hwdec_mapper = ra_hwdec_mapper_create(hwdec, &p->image_params);
+            if (!p->hwdec_mapper)
+                MP_ERR(p, "Initializing texture for hardware decoding failed.\n");
+        }
+        const char **exts = hwdec->glsl_extensions;
+        for (int n = 0; exts && exts[n]; n++)
+            gl_sc_enable_extension(p->sc, (char *)exts[n]);
+        p->hwdec_active = true;
+        p->hwdec_deferred = p->hwdec_mapper && !p->hwdec_mapper->dst_params_ready;
+    }
+    if (!p->hwdec_deferred)
+        init_video_format(p);
 }
 
 static struct dr_buffer *gl_find_dr_buffer(struct gl_video *p, uint8_t *ptr)
@@ -1251,7 +1288,9 @@ static void uninit_video(struct gl_video *p)
     // init_video() on uninitialized gl_video.
     p->real_image_params = (struct mp_image_params){0};
     p->image_params = p->real_image_params;
+    p->plane_count = 0;
     p->hwdec_active = false;
+    p->hwdec_deferred = false;
     p->hwdec_overlay = NULL;
     ra_hwdec_mapper_free(&p->hwdec_mapper);
 }
@@ -1388,8 +1427,17 @@ static void dispatch_compute(struct gl_video *p, int w, int h,
         if (!s->tex)
             continue;
 
-        PRELUDE("#define texmap%d(id) (texture_rot%d * outcoord(id) + "
-               "pixel_size%d * texture_off%d)\n", n, n, n, n);
+        if (s->valid_w) {
+            // Keep padded external images in the same coordinates as the raster pass.
+            gl_sc_uniform_vec2(p->sc, mp_tprintf(32, "image_size%d", n),
+                               (float[]){s->w, s->h});
+            PRELUDE("#define texmap%d(id) (pixel_size%d * (texture_rot%d * "
+                    "(image_size%d * outcoord(id)) + texture_off%d))\n",
+                    n, n, n, n, n);
+        } else {
+            PRELUDE("#define texmap%d(id) (texture_rot%d * outcoord(id) + "
+                    "pixel_size%d * texture_off%d)\n", n, n, n, n);
+        }
         PRELUDE("#define texcoord%d texmap%d(gl_GlobalInvocationID)\n", n, n);
     }
 
@@ -1524,6 +1572,24 @@ static const char *get_tex_swizzle(struct image *img)
     return img->tex->params.format->ordered ? "rgba" : "bgra";
 }
 
+static bool external_image_sample_max(const struct image *img, float max[2])
+{
+    if (!img->valid_w || !img->valid_h)
+        return false;
+
+    const struct ra_tex_params *params = &img->tex->params;
+    if (img->valid_w >= params->w && img->valid_h >= params->h)
+        return false;
+
+    // External samplers can filter subsampled chroma internally. Keep a full
+    // texel off the padding so both luma and chroma stay within the image.
+    max[0] = img->valid_w < params->w
+        ? MPMAX(0.5f, img->valid_w - 1.0f) / params->w : 1.0f;
+    max[1] = img->valid_h < params->h
+        ? MPMAX(0.5f, img->valid_h - 1.0f) / params->h : 1.0f;
+    return true;
+}
+
 // Copy a texture to the vec4 color, while increasing offset. Also applies
 // the texture multiplier to the sampled color
 static void copy_image(struct gl_video *p, unsigned int *offset, struct image img)
@@ -1549,8 +1615,16 @@ static void copy_image(struct gl_video *p, unsigned int *offset, struct image im
         img.multiplier *= 1.0 / (tex_max - 1);
     }
 
-    GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
-          dst, img.multiplier, id, id, src);
+    float max[2];
+    if (external_image_sample_max(&img, max)) {
+        gl_sc_uniform_vec2(p->sc, mp_tprintf(32, "texcoord_max%d", id), max);
+        GLSLF("color.%s = %f * vec4(texture(texture%d, "
+              "min(texcoord%d, texcoord_max%d))).%s;\n",
+              dst, img.multiplier, id, id, id, src);
+    } else {
+        GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
+              dst, img.multiplier, id, id, src);
+    }
 
     *offset += count;
 }
@@ -1594,9 +1668,16 @@ static void hook_prelude(struct gl_video *p, const char *name, int id,
         }
     }
 
-    // Set up the sampling functions
-    GLSLHF("#define %s_tex(pos) (%s_mul * vec4(texture(%s_raw, pos)).%s)\n",
-           name, name, name, crap);
+    // Some GLES compilers need the declared name of external samplers.
+    float max[2];
+    if (external_image_sample_max(&img, max)) {
+        gl_sc_uniform_vec2(p->sc, mp_tprintf(32, "texcoord_max%d", id), max);
+        GLSLHF("#define %s_tex(pos) (%s_mul * vec4(texture(texture%d, "
+               "min(pos, texcoord_max%d))).%s)\n", name, name, id, id, crap);
+    } else {
+        GLSLHF("#define %s_tex(pos) (%s_mul * vec4(texture(texture%d, pos)).%s)\n",
+               name, name, id, crap);
+    }
 
     if (p->ra->caps & RA_CAP_GATHER) {
         GLSLHF("#define %s_gather(pos, c) (%s_mul * vec4("
@@ -3318,9 +3399,7 @@ static void pass_render_frame_dumb(struct gl_video *p)
 static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
                               uint64_t id, int flags)
 {
-    // initialize the texture parameters and temporary variables
-    p->texture_w = p->image_params.w;
-    p->texture_h = p->image_params.h;
+    // Initialize the temporary variables.
     p->texture_offset = identity_trans;
     p->components = 0;
     p->num_saved_imgs = 0;
@@ -3331,6 +3410,8 @@ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
     if (!pass_upload_image(p, mpi, id))
         return false;
 
+    p->texture_w = p->image_params.w;
+    p->texture_h = p->image_params.h;
     if (p->image_params.rotate % 180 == 90)
         MPSWAP(int, p->texture_w, p->texture_h);
 
@@ -3996,11 +4077,15 @@ static bool pass_upload_image(struct gl_video *p, struct mp_image *mpi, uint64_t
         pass_record(p, &perf);
 
         if (ok) {
+            if (p->hwdec_deferred && !p->plane_count)
+                init_video_format(p);
             struct ra_tex **tex = p->hwdec_mapper->tex;
             for (int n = 0; n < p->plane_count; n++) {
+                int w = p->hwdec_deferred ? p->image_params.w : tex[n]->params.w;
+                int h = p->hwdec_deferred ? p->image_params.h : tex[n]->params.h;
                 vimg->planes[n] = (struct texplane){
-                    .w = tex[n]->params.w,
-                    .h = tex[n]->params.h,
+                    .w = w,
+                    .h = h,
                     .tex = tex[n],
                     .flipped = p->image_params.vflip,
                 };
@@ -4385,15 +4470,7 @@ bool gl_video_check_format(struct gl_video *p, int mp_format)
     if (ra_get_imgfmt_desc(p->ra, mp_format, &desc) &&
         is_imgfmt_desc_supported(p, &desc))
         return true;
-    struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, mp_format);
-    if (hwdec) {
-        const struct ra_hwdec_mapper_driver *mapper = hwdec->driver->mapper;
-        if (mapper && mapper->needs_dst_params_probe &&
-            mapper->needs_dst_params_probe(p->ra))
-            return false;
-        return true;
-    }
-    return false;
+    return ra_hwdec_get(&p->hwdec_ctx, mp_format) != NULL;
 }
 
 void gl_video_config(struct gl_video *p, struct mp_image_params *params)

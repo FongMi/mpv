@@ -981,7 +981,7 @@ void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
 
     // Helper: Compute a stochastic approximation of the avg color around a
     // pixel
-    GLSLHF("vec4 average(float range, inout float h) {\n");
+    GLSLHF("vec4 deband_average(float range, inout float h) {\n");
         // Compute a random rangle and distance
         GLSLH(float dist = rand(h) * range;     h = permute(h);)
         GLSLH(float dir  = rand(h) * 6.2831853; h = permute(h);)
@@ -1004,7 +1004,7 @@ void pass_sample_deband(struct gl_shader_cache *sc, struct deband_opts *opts,
     for (int i = 1; i <= opts->iterations; i++) {
         // Sample the average pixel and use it instead of the original if
         // the difference is below the given threshold
-        GLSLF("avg = average(%f, h);\n", i * opts->range);
+        GLSLF("avg = deband_average(%f, h);\n", i * opts->range);
         GLSL(diff = abs(color - avg);)
         GLSLF("color = mix(avg, color, %s(greaterThan(diff, vec4(%f))));\n",
               gl_sc_bvec(sc, 4), opts->threshold / (i * 16384.0));
