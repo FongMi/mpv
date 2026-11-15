@@ -5,6 +5,7 @@
 #endif
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -158,6 +159,63 @@ static void update_core_idle_state(struct MPContext *ctx) {}
 
 static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 
+#define AVERROR(x) (-(x))
+#define AVERROR_EOF (-999)
+#define AVERROR_BUG (-998)
+#define AV_PIX_FMT_MEDIACODEC 1
+#define AVDISCARD_ALL 99
+#define IMGFMT_CUDA 2
+#define HWDEC_WAIT_KEYFRAME_COUNT 2
+#define MP_DBG(...)
+#define MP_ERR(...)
+#define mp_assert assert
+#define MP_TARRAY_APPEND(ctx, array, num, item) do { (void)(item); abort(); } while (0)
+
+typedef struct codec { int skip_frame, flushes, feeds, reads; } AVCodecContext;
+typedef struct frame { void *buf[4]; int pts, pkt_dts, duration; } AVFrame;
+struct mp_image { int imgfmt, pts, dts, pkt_duration; void *planes[4]; };
+struct demux_packet { bool keyframe; };
+struct hwdec_info { bool copying; int pix_fmt; };
+struct hwdec_opts { int software_fallback; };
+struct mp_filter { void *priv, *log, *packet_pool; };
+typedef struct {
+    AVCodecContext *avctx;
+    AVFrame *pic;
+    void *avpkt, *codec;
+    bool flushing, deferred_eof_reset, hwdec_request_reinit, use_hwdec;
+    bool hwdec_failed, intra_only, hw_probing, force_eof;
+    int wait_for_keyframe, num_requeue_packets, codec_timebase;
+    int num_sent_packets, num_delay_queue, hwdec_fail_count;
+    struct hwdec_opts *hwdec_opts;
+    struct hwdec_info hwdec;
+    struct demux_packet **requeue_packets;
+} vd_ffmpeg_ctx;
+
+static bool avcodec_is_open(AVCodecContext *ctx) { return !!ctx; }
+static void avcodec_flush_buffers(AVCodecContext *ctx) { ctx->flushes++; }
+static int avcodec_send_packet(AVCodecContext *ctx, const void *packet)
+{
+    ctx->feeds++;
+    return 0;
+}
+static int avcodec_receive_frame(AVCodecContext *ctx, AVFrame *frame)
+{
+    ctx->reads++;
+    return AVERROR_EOF;
+}
+static void prepare_decoding(struct mp_filter *filter) {}
+static void mp_set_av_packet(void *pkt, struct demux_packet *source, int *tbase) {}
+static struct demux_packet *demux_copy_packet(void *pool, struct demux_packet *p)
+{
+    return p;
+}
+static void send_queued_packet(struct mp_filter *filter) { abort(); }
+static void handle_err(struct mp_filter *filter) { abort(); }
+static void mp_codec_info_from_av(AVCodecContext *avctx, void *codec) { abort(); }
+static struct mp_image *mp_image_from_av_frame(AVFrame *frame) { abort(); }
+static void av_frame_unref(AVFrame *frame) { abort(); }
+static int mp_pts_from_av(int value, int *tbase) { return value; }
+
 #include "vo_decoder_flush_functions.h"
 
 static int retire_decoder_outputs(struct vo *vo, int request, void *data)
@@ -231,8 +289,41 @@ static void test_flush(int result, bool current)
 #endif
 }
 
+static void test_codec_eof(void)
+{
+    AVCodecContext codec = {0};
+    vd_ffmpeg_ctx ctx = {
+        .avctx = &codec, .use_hwdec = true, .hwdec.pix_fmt = AV_PIX_FMT_MEDIACODEC,
+        .num_delay_queue = 1,
+    };
+    struct mp_filter filter = {.priv = &ctx};
+    struct demux_packet packet = {.keyframe = true};
+
+    assert(decode_frame(&filter) == AVERROR_EOF);
+    assert(!codec.flushes && !ctx.deferred_eof_reset && codec.reads == 1);
+    ctx.num_delay_queue = 0;
+    assert(decode_frame(&filter) == AVERROR_EOF);
+    assert(!codec.flushes && ctx.deferred_eof_reset && codec.reads == 2);
+    assert(decode_frame(&filter) == AVERROR_EOF && codec.reads == 2);
+    assert(send_packet(&filter, NULL) == AVERROR_EOF && !codec.feeds && !codec.flushes);
+    assert(send_packet(&filter, &packet) == 0);
+    assert(codec.flushes == 1 && codec.feeds == 1 && !ctx.deferred_eof_reset);
+    assert(decode_frame(&filter) == AVERROR_EOF && ctx.deferred_eof_reset);
+    reset_avctx(&filter);
+    assert(codec.flushes == 2 && !ctx.deferred_eof_reset);
+    assert(send_packet(&filter, &packet) == 0 && codec.flushes == 2);
+
+    ctx.hwdec.copying = true;
+    assert(decode_frame(&filter) == AVERROR_EOF);
+    assert(codec.flushes == 3 && !ctx.deferred_eof_reset);
+    ctx.use_hwdec = false;
+    assert(decode_frame(&filter) == AVERROR_EOF);
+    assert(codec.flushes == 4 && !ctx.deferred_eof_reset);
+}
+
 int main(void)
 {
+    test_codec_eof();
 #ifndef _WIN32
     assert(pthread_mutex_init(&worker.lock, NULL) == 0);
     assert(pthread_cond_init(&worker.wake, NULL) == 0);
