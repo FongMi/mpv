@@ -272,6 +272,7 @@ typedef struct lavc_ctx {
     AVRational codec_timebase;
     enum AVDiscard skip_frame;
     bool flushing;
+    bool deferred_eof_reset;
     struct lavc_state state;
     const char *decoder;
     bool hwdec_failed;
@@ -661,8 +662,8 @@ static void select_and_set_hwdec(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
     const char *codec = ctx->codec->codec;
-    bool native_dovi_sink =
-        ctx->vo && (ctx->vo->driver->caps & VO_CAP_NATIVE_DOVI);
+    bool direct_mediacodec =
+        ctx->vo && (ctx->vo->driver->caps & VO_CAP_MEDIACODEC_DIRECT);
 
     update_hwdec_options(ctx);
 
@@ -708,8 +709,8 @@ static void select_and_set_hwdec(struct mp_filter *vd)
                 if (already_attempted)
                     continue;
 
-                if (native_dovi_sink && hwdec->copying) {
-                    MP_VERBOSE(vd, "Native Dolby Vision output cannot use a "
+                if (direct_mediacodec && hwdec->copying) {
+                    MP_VERBOSE(vd, "Direct MediaCodec output cannot use a "
                                    "copying hardware decoder.\n");
                     continue;
                 }
@@ -798,10 +799,8 @@ static void select_and_set_hwdec(struct mp_filter *vd)
     } else {
         // If software fallback is disabled and we get here, all hwdec must
         // have failed. Tell the ctx to always force an eof.
-        if (native_dovi_sink) {
-            MP_WARN(ctx, "Native Dolby Vision output requires hardware "
-                         "decoding; retrying with the configured video "
-                         "output.\n");
+        if (direct_mediacodec) {
+            MP_WARN(ctx, "Direct MediaCodec output requires hardware decoding.\n");
             ctx->force_eof = true;
         } else if (ctx->hwdec_opts->software_fallback == INT_MAX) {
             MP_WARN(ctx, "Software decoding fallback is disabled.\n");
@@ -1023,8 +1022,7 @@ static void init_avctx(struct mp_filter *vd)
         break;
     }
 
-    bool native_dovi_sink =
-        ctx->vo && (ctx->vo->driver->caps & VO_CAP_NATIVE_DOVI);
+    bool native_dovi_sink = ctx->vo && ctx->vo->extra.native_dovi_sink;
     bool gpu_dovi_mapping = supports_gpu_dovi_mapping(ctx);
     set_decoder_avopts(vd->log, avctx, lavc_param->avopts,
                        native_dovi_sink, gpu_dovi_mapping);
@@ -1075,6 +1073,7 @@ static void reset_avctx(struct mp_filter *vd)
     if (ctx->avctx && avcodec_is_open(ctx->avctx))
         avcodec_flush_buffers(ctx->avctx);
     ctx->flushing = false;
+    ctx->deferred_eof_reset = false;
     ctx->hwdec_request_reinit = false;
     // Wait for the first keyframe after reset to ensure the decoder state is
     // valid. Seeking should already jump to a keyframe, so this is safe.
@@ -1122,6 +1121,7 @@ static void uninit_avctx(struct mp_filter *vd)
     ctx->hwdec_failed = false;
     ctx->hwdec_fail_count = 0;
     ctx->max_delay_queue = 0;
+    ctx->deferred_eof_reset = false;
     ctx->hw_probing = false;
     ctx->hwdec = (struct hwdec_info){0};
     ctx->use_hwdec = false;
@@ -1404,8 +1404,10 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
     if (ctx->hwdec_failed)
         return AVERROR(EAGAIN);
 
-    if (!ctx->avctx)
+    if (!ctx->avctx || (ctx->deferred_eof_reset && !pkt))
         return AVERROR_EOF;
+    if (ctx->deferred_eof_reset)
+        reset_avctx(vd);
 
     prepare_decoding(vd);
 
@@ -1457,7 +1459,7 @@ static int decode_frame(struct mp_filter *vd)
     vd_ffmpeg_ctx *ctx = vd->priv;
     AVCodecContext *avctx = ctx->avctx;
 
-    if (!avctx || ctx->force_eof)
+    if (!avctx || ctx->force_eof || ctx->deferred_eof_reset)
         return AVERROR_EOF;
 
     prepare_decoding(vd);
@@ -1469,12 +1471,18 @@ static int decode_frame(struct mp_filter *vd)
     int ret = avcodec_receive_frame(avctx, ctx->pic);
     if (ret < 0) {
         if (ret == AVERROR_EOF) {
-            // If flushing was initialized earlier and has ended now, make it
-            // start over in case we get new packets at some point in the future.
-            // This must take the delay queue into account, so avctx returns EOF
-            // until the delay queue has been drained.
-            if (!ctx->num_delay_queue)
-                reset_avctx(vd);
+            if (!ctx->num_delay_queue) {
+                // MediaCodec's flush also invalidates decoded buffers already
+                // owned by downstream filters and the VO. Keep them valid at
+                // EOF until the next packet or an explicit decoder reset.
+                if (ctx->use_hwdec && !ctx->hwdec.copying &&
+                    ctx->hwdec.pix_fmt == AV_PIX_FMT_MEDIACODEC)
+                {
+                    ctx->deferred_eof_reset = true;
+                } else {
+                    reset_avctx(vd);
+                }
+            }
         } else if (ret == AVERROR(EAGAIN)) {
             // just retry after caller writes a packet
         } else {

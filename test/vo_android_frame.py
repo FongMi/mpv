@@ -42,7 +42,8 @@ def generate(root, output):
                  "predict_display_time", "late_frame_catches_up",
                  "check_timed_frame_late", "record_present", "update_vsync_grid",
                  "read_opts", "forget_frames", "run_reconfig", "vo_queue_frame",
-                 "vo_seek_reset", "vo_has_video_frame", "advance_vsyncs", "schedule_vsync_slot",
+                 "vo_seek_reset", "inherit_video_frame", "vo_has_video_frame",
+                 "vo_get_video_frame_wid", "advance_vsyncs", "schedule_vsync_slot",
                  "render_frame", "do_redraw"):
         source += function(vo, name)
     playloop = (root / "player/playloop.c").read_text(encoding="utf-8")
