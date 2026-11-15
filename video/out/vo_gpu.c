@@ -327,6 +327,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
         talloc_free(ctx_opts);
         return true;
     }
+    case VOCTRL_PREPARE_DECODER_FLUSH:
+        return gl_video_prepare_decoder_flush(p->renderer) ? VO_TRUE : VO_FALSE;
     case VOCTRL_RESET:
         gl_video_reset(p->renderer);
         return true;

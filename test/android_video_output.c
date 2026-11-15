@@ -77,6 +77,7 @@ struct track {
     bool selected;
 };
 struct vo_chain {
+    struct vo *vo;
     struct track *track;
     bool is_coverart;
     struct mp_pin *filter_src;
@@ -116,7 +117,7 @@ static struct ao_chain audio_output;
 static struct mp_pin filter_input;
 static struct mp_filter filter = {.pins = {&filter_input}};
 static struct mp_output_chain output_filter = {.f = &filter};
-static struct vo_chain chain = {.filter = &output_filter};
+static struct vo_chain chain = {.vo = &output, .filter = &output_filter};
 static struct track *last_initialized_track;
 static bool simulated_direct_active, direct_wanted;
 static int last_control, control_result = 1, destroyed, initialized, seeks, wakeups;
@@ -207,6 +208,7 @@ static void reinit_sub(struct MPContext *ctx, struct track *track) {}
 static void reselect_demux_stream(struct MPContext *ctx, struct track *track,
                                   bool refresh_only) {}
 static void vo_chain_reset_state(struct vo_chain *vo_c) {}
+static void vo_prepare_decoder_flush(struct vo *vo) {}
 static void vo_chain_uninit(struct vo_chain *vo_c)
 {
     if (vo_c->filter_src)

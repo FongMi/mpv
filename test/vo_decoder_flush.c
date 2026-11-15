@@ -1,5 +1,4 @@
-// Actual core/VO lifecycle functions; codec generation and dispatch services
-// are stubbed. Backend references are tested separately in vo_gpu_next.c.
+// Actual core/VO lifecycle functions with stubbed codec and dispatch services.
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -48,10 +47,14 @@ struct vo_driver { int (*control)(struct vo *, int, void *); };
 struct vo { struct vo_internal *in; const struct vo_driver *driver; };
 struct seek_params { int unused; };
 struct track { void *dec, *d_sub; };
+struct vo_chain { struct vo *vo; };
+enum { MPV_EVENT_VIDEO_RECONFIG, STATUS_EOF };
 struct MPContext {
     void *filter_root, *demuxer, *encode_lavc_ctx;
     struct track **tracks;
     struct vo *video_out;
+    struct vo_chain *vo_chain;
+    int video_status;
     int num_tracks, play_dir, step_frames, cache_buffer;
     bool paused_for_cache, hrseek_active, hrseek_lastframe, hrseek_backstep;
     bool ab_loop_clip, restart_complete;
@@ -156,6 +159,14 @@ static void sub_set_play_dir(void *sub, int dir) {}
 static void update_internal_pause_state(struct MPContext *ctx) {}
 static void encode_lavc_discontinuity(void *encoder) {}
 static void update_core_idle_state(struct MPContext *ctx) {}
+static void mp_notify(struct MPContext *ctx, int event, void *data) {}
+static void vo_chain_uninit(struct vo_chain *chain)
+{
+    assert(worker.controls == 1);
+    assert(chain->vo->in->send_reset);
+    worker.flushes++;
+    worker.serial++;
+}
 
 static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 
@@ -165,6 +176,7 @@ static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 #define AV_PIX_FMT_MEDIACODEC 1
 #define AVDISCARD_ALL 99
 #define IMGFMT_CUDA 2
+#define IMGFMT_MEDIACODEC 3
 #define HWDEC_WAIT_KEYFRAME_COUNT 2
 #define MP_DBG(...)
 #define MP_ERR(...)
@@ -216,7 +228,51 @@ static struct mp_image *mp_image_from_av_frame(AVFrame *frame) { abort(); }
 static void av_frame_unref(AVFrame *frame) { abort(); }
 static int mp_pts_from_av(int value, int *tbase) { return value; }
 
+struct mp_image_params { int imgfmt; };
+struct ra_hwdec_mapper_driver { bool consumes_source; };
+struct ra_hwdec_mapper { const struct ra_hwdec_mapper_driver *driver; };
+struct gl_video {
+    struct mp_image_params real_image_params, image_params;
+    struct ra_hwdec_mapper *hwdec_mapper;
+    int uninit_count, init_count, reset_count;
+};
+
+static void uninit_video(struct gl_video *p)
+{
+    p->uninit_count++;
+    p->real_image_params = p->image_params = (struct mp_image_params){0};
+}
+
+static void init_video(struct gl_video *p)
+{
+    assert(p->uninit_count == 1);
+    assert(p->image_params.imgfmt == IMGFMT_MEDIACODEC);
+    p->init_count++;
+}
+
+static void gl_video_reset_surfaces(struct gl_video *p)
+{
+    assert(p->init_count == 1);
+    p->reset_count++;
+}
+
 #include "vo_decoder_flush_functions.h"
+
+static void test_gpu_mapper_flush(void)
+{
+    const struct ra_hwdec_mapper_driver passthrough = {0};
+    const struct ra_hwdec_mapper_driver consuming = {.consumes_source = true};
+    struct ra_hwdec_mapper mapper = {.driver = &passthrough};
+    struct gl_video gpu = {.real_image_params.imgfmt = IMGFMT_MEDIACODEC};
+    assert(!gl_video_prepare_decoder_flush(&gpu));
+    gpu.hwdec_mapper = &mapper;
+    assert(!gl_video_prepare_decoder_flush(&gpu));
+    assert(!gpu.uninit_count && !gpu.init_count && !gpu.reset_count);
+    mapper.driver = &consuming;
+    assert(gl_video_prepare_decoder_flush(&gpu));
+    assert(gpu.real_image_params.imgfmt == IMGFMT_MEDIACODEC);
+    assert(gpu.uninit_count == 1 && gpu.init_count == 1 && gpu.reset_count == 1);
+}
 
 static int retire_decoder_outputs(struct vo *vo, int request, void *data)
 {
@@ -230,7 +286,7 @@ static int retire_decoder_outputs(struct vo *vo, int request, void *data)
     return worker.control_result;
 }
 
-static void test_flush(int result, bool current)
+static void test_flush(int result, bool current, bool teardown)
 {
     worker.serial = worker.buffer_serial = 1;
     worker.entered = worker.resume = worker.mapped = worker.dispatch = false;
@@ -264,7 +320,14 @@ static void test_flush(int result, bool current)
         wait_worker();
     mp_mutex_unlock(&worker.lock);
     struct MPContext ctx = {.video_out = &vo};
-    reset_playback_state(&ctx);
+    if (teardown) {
+        struct vo_chain chain = {.vo = &vo};
+        ctx.vo_chain = &chain;
+        uninit_video_chain(&ctx);
+        assert(!ctx.vo_chain && ctx.video_status == STATUS_EOF);
+    } else {
+        reset_playback_state(&ctx);
+    }
 #ifdef _WIN32
     assert(WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0);
     CloseHandle(thread);
@@ -323,16 +386,18 @@ static void test_codec_eof(void)
 
 int main(void)
 {
+    test_gpu_mapper_flush();
     test_codec_eof();
 #ifndef _WIN32
     assert(pthread_mutex_init(&worker.lock, NULL) == 0);
     assert(pthread_cond_init(&worker.wake, NULL) == 0);
 #endif
-    test_flush(VO_TRUE, true);
-    test_flush(VO_TRUE, false); // Queued only, no current or mapper required.
-    test_flush(VO_FALSE, false);
-    test_flush(VO_FALSE, true);
-    test_flush(VO_NOTIMPL, true); // Other VOs retain their existing redraw contract.
+    test_flush(VO_TRUE, true, false);
+    test_flush(VO_TRUE, false, false);
+    test_flush(VO_FALSE, false, false);
+    test_flush(VO_FALSE, true, false);
+    test_flush(VO_NOTIMPL, true, false);
+    test_flush(VO_TRUE, true, true);
 #ifndef _WIN32
     pthread_cond_destroy(&worker.wake);
     pthread_mutex_destroy(&worker.lock);
