@@ -15,6 +15,7 @@ def generate(root, output):
         vo[begin:vo.index("\n};", begin) + 3], encoding="utf-8")
     header = (root / "video/out/vo.h").read_text(encoding="utf-8")
     core = (root / "player/playloop.c").read_text(encoding="utf-8")
+    decoder = (root / "video/decode/vd_lavc.c").read_text(encoding="utf-8")
     control = re.search(r"enum mp_voctrl \{.*?^\};", header, re.M | re.S)[0]
     event = re.search(r"^\s*VO_EVENT_PRESENTATION_DELAY\s*=\s*[^,]+,",
                       header, re.M)[0].strip()
@@ -26,7 +27,9 @@ def generate(root, output):
              "vo_prepare_decoder_flush", "vo_seek_reset")
     output.write_text("\n".join([control, "enum { " + event + " };", maximum] + results +
                       [function(vo, name) for name in names] +
-                      [function(core, "reset_playback_state")]), encoding="utf-8")
+                      [function(core, "reset_playback_state")] +
+                      [function(decoder, name) for name in
+                       ("reset_avctx", "send_packet", "decode_frame")]), encoding="utf-8")
 
 
 if __name__ == "__main__":
