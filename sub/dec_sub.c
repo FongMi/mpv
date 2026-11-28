@@ -439,6 +439,21 @@ struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
     return res;
 }
 
+// Reads the decoded subtitle without changing the state used by the VO.
+bool sub_get_bitmap_frame(struct dec_sub *sub, double pts, bool read_bitmaps,
+                          struct sd_bitmap_frame *frame)
+{
+    mp_mutex_lock(&sub->lock);
+    pts = pts_to_subtitle(sub, pts);
+    bool available = sub->sd->driver->get_bitmap_frame &&
+        (sub->end == MP_NOPTS_VALUE || pts < sub->end) &&
+        sub->sd->driver->get_bitmap_frame(sub->sd, pts, read_bitmaps, frame);
+    if (available)
+        frame->start = pts_from_subtitle(sub, frame->start);
+    mp_mutex_unlock(&sub->lock);
+    return available;
+}
+
 // The returned string is talloc'ed.
 char *sub_get_text(struct dec_sub *sub, double pts, enum sd_text_type type)
 {
