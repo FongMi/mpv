@@ -3467,6 +3467,21 @@ Property list
 ``secondary-sub-text``
     Same as ``sub-text`` (with the same sub-properties), but for the secondary subtitles.
 
+``sub-bitmap``, ``secondary-sub-bitmap``
+    The current decoded bitmap subtitle for the selected primary or
+    secondary track. Available independently of subtitle visibility.
+
+    When read as ``MPV_FORMAT_NODE``, the value is a map with the keys
+    ``id`` (frame identifier), ``track-id`` (subtitle track ID), ``start``
+    (start time in seconds), and ``parts`` (an array of images). Each image
+    has integer ``width`` and ``height`` and a ``bgra`` byte array containing
+    tightly packed premultiplied BGRA pixels.
+
+    ``sub-bitmap/id``, ``secondary-sub-bitmap/id``
+        The current decoded frame identifier, or 0 when no bitmap is active.
+        Identifiers remain distinct when the decoder is recreated. Observe
+        this integer to be notified of changes before reading the image data.
+
 ``sub-start``
     The current subtitle start time (in seconds). If there's multiple current
     subtitles, returns the first start time. If no current subtitle is present

@@ -3764,6 +3764,88 @@ static int mp_property_sub_text(void *ctx, struct m_property *prop,
     return M_PROPERTY_NOT_IMPLEMENTED;
 }
 
+static bool append_sub_bitmap(struct mpv_node *parts, struct sub_bitmap *part)
+{
+    if (part->w <= 0 || part->h <= 0 || part->stride / 4 < part->w ||
+        (uint64_t)part->w * part->h * 4 > INT_MAX)
+        return false;
+
+    size_t stride = (size_t)part->w * 4;
+    struct mpv_node *node = node_array_add(parts, MPV_FORMAT_NODE_MAP);
+    node_map_add_int64(node, "width", part->w);
+    node_map_add_int64(node, "height", part->h);
+    struct mpv_byte_array *data =
+        node_map_add(node, "bgra", MPV_FORMAT_BYTE_ARRAY)->u.ba;
+    data->size = stride * part->h;
+    data->data = talloc_size(data, data->size);
+    for (int y = 0; y < part->h; y++) {
+        memcpy((uint8_t *)data->data + y * stride,
+               (uint8_t *)part->bitmap + (size_t)y * part->stride, stride);
+    }
+    return true;
+}
+
+static int mp_property_sub_bitmap(void *ctx, struct m_property *prop,
+                                  int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    int index = *(int *)prop->priv;
+    bool id_only = false;
+    if (action == M_PROPERTY_KEY_ACTION) {
+        struct m_property_action_arg *key = arg;
+        if (strcmp(key->key, "id") != 0)
+            return M_PROPERTY_UNKNOWN;
+        action = key->action;
+        arg = key->arg;
+        id_only = true;
+    }
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){
+            .type = id_only ? CONF_TYPE_INT64 : CONF_TYPE_NODE,
+        };
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET && action != M_PROPERTY_GET_NODE)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+
+    struct track *track = mpctx->current_track[index][STREAM_SUB];
+    double pts = mpctx->playback_pts;
+    struct sd_bitmap_frame frame;
+    bool available = track && track->d_sub && mpctx->restart_complete &&
+        pts != MP_NOPTS_VALUE &&
+        sub_get_bitmap_frame(track->d_sub, pts, !id_only, &frame);
+    int64_t id = available ? frame.id : 0;
+    if (id_only) {
+        if (action == M_PROPERTY_GET_NODE) {
+            *(struct mpv_node *)arg = (struct mpv_node){
+                .u.int64 = id, .format = MPV_FORMAT_INT64,
+            };
+        } else {
+            *(int64_t *)arg = id;
+        }
+        return M_PROPERTY_OK;
+    }
+    if (!available)
+        return M_PROPERTY_UNAVAILABLE;
+
+    struct mpv_node *node = arg;
+    node_init(node, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_int64(node, "id", id);
+    node_map_add_int64(node, "track-id", track->user_tid);
+    double start = frame.start == MP_NOPTS_VALUE ? pts : frame.start;
+    node_map_add_double(node, "start", start);
+    struct mpv_node *parts = node_map_add(node, "parts", MPV_FORMAT_NODE_ARRAY);
+    bool ok = true;
+    for (int n = 0; ok && n < frame.bitmaps->num_parts; n++)
+        ok = append_sub_bitmap(parts, &frame.bitmaps->parts[n]);
+    talloc_free(frame.bitmaps);
+    if (!ok) {
+        talloc_free(node->u.list);
+        return M_PROPERTY_ERROR;
+    }
+    return M_PROPERTY_OK;
+}
+
 static struct sd_times get_times(void *ctx, struct m_property *prop,
                                 int action, void *arg)
 {
@@ -5102,6 +5184,8 @@ static const struct m_property mp_properties_base[] = {
         .priv = (void *)&(const int[]){0, SD_TEXT_TYPE_PLAIN}},
     {"secondary-sub-text", mp_property_sub_text,
         .priv = (void *)&(const int[]){1, SD_TEXT_TYPE_PLAIN}},
+    {"sub-bitmap", mp_property_sub_bitmap, .priv = (void *)&(const int){0}},
+    {"secondary-sub-bitmap", mp_property_sub_bitmap, .priv = (void *)&(const int){1}},
     M_PROPERTY_DEPRECATED_ALIAS("sub-text-ass", "sub-text/ass"),
     {"sub-start", mp_property_sub_start,
         .priv = (void *)&(const int){0}},
@@ -5189,7 +5273,8 @@ static const char *const *const mp_event_property_change[] = {
     E(MPV_EVENT_FILE_LOADED, "*"),
     E(MP_EVENT_CHANGE_ALL, "*"),
     E(MP_EVENT_TRACKS_CHANGED, "track-list", "current-tracks"),
-    E(MP_EVENT_TRACK_SWITCHED, "track-list", "current-tracks"),
+    E(MP_EVENT_TRACK_SWITCHED, "track-list", "current-tracks", "sub-bitmap",
+      "secondary-sub-bitmap"),
     E(MPV_EVENT_IDLE, "*"),
     E(MPV_EVENT_TICK, "time-pos", "audio-pts", "stream-pos", "avsync",
       "percent-pos", "time-remaining", "playtime-remaining", "playback-time",
@@ -5197,7 +5282,8 @@ static const char *const *const mp_event_property_change[] = {
       "video-speed-correction", "vo-delayed-frame-count", "mistimed-frame-count",
       "vsync-ratio", "estimated-display-fps",
       "vsync-jitter", "sub-text",
-      "secondary-sub-text", "audio-bitrate", "video-bitrate", "sub-bitrate",
+      "secondary-sub-text", "sub-bitmap", "secondary-sub-bitmap",
+      "audio-bitrate", "video-bitrate", "sub-bitrate",
       "decoder-frame-drop-count", "frame-drop-count", "video-frame-info",
       "vf-metadata", "af-metadata", "sub-start", "sub-end", "secondary-sub-start",
       "secondary-sub-end", "sub-lines", "secondary-sub-lines", "video-out-params",
@@ -5216,8 +5302,10 @@ static const char *const *const mp_event_property_change[] = {
       "current-ao", "audio-codec-name", "audio-params", "track-list", "current-tracks",
       "audio-out-params", "audio-passthrough-failed", "volume-max", "volume-gain-min",
       "volume-gain-max", "mixer-active"),
-    E(MPV_EVENT_SEEK, "seeking", "core-idle", "eof-reached"),
-    E(MPV_EVENT_PLAYBACK_RESTART, "seeking", "core-idle", "eof-reached"),
+    E(MPV_EVENT_SEEK, "seeking", "core-idle", "eof-reached", "sub-bitmap",
+      "secondary-sub-bitmap"),
+    E(MPV_EVENT_PLAYBACK_RESTART, "seeking", "core-idle", "eof-reached",
+      "sub-bitmap", "secondary-sub-bitmap"),
     E(MP_EVENT_METADATA_UPDATE, "metadata", "filtered-metadata", "media-title"),
     E(MP_EVENT_CHAPTER_CHANGE, "chapter", "chapter-metadata"),
     E(MP_EVENT_CACHE_UPDATE,

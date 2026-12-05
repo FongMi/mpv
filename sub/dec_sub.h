@@ -36,6 +36,12 @@ struct sd_times {
     double end;
 };
 
+struct sd_bitmap_frame {
+    int64_t id;
+    double start;
+    struct sub_bitmaps *bitmaps;
+};
+
 struct attachment_list {
     struct demux_attachment *entries;
     int num_entries;
@@ -63,6 +69,8 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
                       bool *packets_read, bool *sub_updated);
 struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
                                     int format, double pts);
+bool sub_get_bitmap_frame(struct dec_sub *sub, double pts, bool read_bitmaps,
+                          struct sd_bitmap_frame *frame);
 char *sub_get_text(struct dec_sub *sub, double pts, enum sd_text_type type);
 char *sub_ass_get_extradata(struct dec_sub *sub);
 struct sd_times sub_get_times(struct dec_sub *sub, double pts);
