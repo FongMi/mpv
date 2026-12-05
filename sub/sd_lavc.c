@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/common.h>
@@ -37,6 +38,8 @@
 
 #define MAX_QUEUE 4
 
+static atomic_int_least64_t next_decoded_id = 1;
+
 struct sub {
     bool valid;
     AVSubtitle avsub;
@@ -48,6 +51,7 @@ struct sub {
     double pts;
     double endpts;
     int64_t id;
+    int64_t decoded_id;
 };
 
 struct seekpoint {
@@ -177,6 +181,8 @@ static void alloc_sub(struct sd_lavc_priv *priv)
     priv->subs[0].src_w = 0;
     priv->subs[0].src_h = 0;
     priv->subs[0].id = priv->new_id++;
+    priv->subs[0].decoded_id =
+        atomic_fetch_add_explicit(&next_decoded_id, 1, memory_order_relaxed);
 }
 
 static void convert_pal(uint32_t *colors, size_t count,
@@ -648,6 +654,33 @@ static struct sd_times get_times(struct sd *sd, double pts)
     return res;
 }
 
+static bool get_bitmap_frame(struct sd *sd, double pts, bool read_bitmaps,
+                             struct sd_bitmap_frame *frame)
+{
+    struct sd_lavc_priv *priv = sd->priv;
+    struct sub *current = get_current(priv, pts);
+    if (!current || !current->count)
+        return false;
+
+    // Rendering options can rebuild bitmaps for the same decoded subtitle.
+    *frame = (struct sd_bitmap_frame){
+        .id = current->decoded_id,
+        .start = current->pts,
+    };
+    if (read_bitmaps) {
+        struct sub_bitmaps bitmaps = {
+            .parts = current->inbitmaps,
+            .num_parts = current->count,
+            .format = SUBBITMAP_BGRA,
+            .packed = current->data,
+            .packed_w = current->bound_w,
+            .packed_h = current->bound_h,
+        };
+        frame->bitmaps = sub_bitmaps_copy(NULL, &bitmaps);
+    }
+    return true;
+}
+
 static bool accepts_packet(struct sd *sd, double min_pts)
 {
     struct sd_lavc_priv *priv = sd->priv;
@@ -814,6 +847,7 @@ const struct sd_functions sd_lavc = {
     .init = init,
     .decode = decode,
     .get_bitmaps = get_bitmaps,
+    .get_bitmap_frame = get_bitmap_frame,
     .get_times = get_times,
     .accepts_packet = accepts_packet,
     .control = control,
