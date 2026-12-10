@@ -58,6 +58,7 @@ enum {
     YCBCR_BT709_TV, YCBCR_BT709_PC, YCBCR_SMPTE240M_TV, YCBCR_SMPTE240M_PC,
 };
 enum { IMGFMT_Y8, IMGFMT_BGRA };
+enum { ASS_STYLE_OVERRIDE_NONE, ASS_STYLE_OVERRIDE_STRIP };
 enum sd_ctrl {
     SD_CTRL_SUB_STEP, SD_CTRL_SET_ANIMATED_CHECK, SD_CTRL_RESET_SOFT,
     SD_CTRL_SET_VIDEO_PARAMS, SD_CTRL_UPDATE_OPTS,
@@ -66,6 +67,7 @@ enum sd_ctrl {
 #define CONTROL_UNKNOWN 0
 #define UPDATE_SUB_FILT 1
 #define UPDATE_SUB_HARD 2
+#define UPDATE_SUB_ASS_STYLE 4
 #define SUB_SEEK_OFFSET 0.01
 
 struct pl_color_repr { enum pl_color_system sys; enum pl_color_levels levels; };
@@ -119,10 +121,12 @@ struct sub_bitmap_copy_cache {
 };
 struct mp_subtitle_opts {
     int ass_vsfilter_color_compat;
-    bool sub_scale_signs;
+    char *ass_styles_file;
+    bool sub_scale_signs, ass_enabled;
 };
 struct mp_subtitle_shared_opts {
     float sub_scale[2], sub_pos[2], sub_offset_y[2];
+    int ass_style_override[2];
 };
 struct sd_ass_priv {
     struct mp_sub_packer *packer;
@@ -131,7 +135,7 @@ struct sd_ass_priv {
     struct mp_image_params video_params, last_params;
     struct sub_bitmap_copy_cache *copy_cache;
     bool ass_configured, layout_change_pending, color_mangle_changed;
-    bool check_animated, clear_once;
+    bool check_animated, clear_once, renderer_uses_plaintext;
 };
 struct sd {
     struct sd_ass_priv *priv;
@@ -296,11 +300,36 @@ static long long ass_step_sub(ASS_Track *track, long long ts, double step)
     (void)track; (void)ts; (void)step;
     abort();
 }
-static void reset(struct sd *sd) { (void)sd; abort(); }
+static int style_resets, track_destroys, track_inits, renderer_starts, renderer_stops;
+static void reset(struct sd *sd)
+{
+    assert(((struct sd_ass_priv *)sd->priv)->clear_once);
+    style_resets++;
+}
+static void ass_tracks_destroy(struct sd_ass_priv *ctx) { (void)ctx; track_destroys++; }
+static void ass_tracks_init(struct sd *sd) { (void)sd; track_inits++; }
 static void filters_destroy(struct sd *sd) { (void)sd; abort(); }
 static void filters_init(struct sd *sd) { (void)sd; abort(); }
-static void assobjects_destroy(struct sd *sd) { (void)sd; abort(); }
-static void assobjects_init(struct sd *sd) { (void)sd; abort(); }
+static int library_destroys, library_inits;
+static void assobjects_destroy(struct sd *sd) { (void)sd; library_destroys++; }
+static void assobjects_init(struct sd *sd) { (void)sd; library_inits++; }
+
+static bool uses_plaintext(struct sd *sd);
+
+static void enable_output(struct sd *sd, bool enable)
+{
+    static ASS_Renderer renderer;
+    struct sd_ass_priv *ctx = sd->priv;
+    assert(enable != !!ctx->ass_renderer);
+    if (enable) {
+        ctx->ass_renderer = &renderer;
+        ctx->renderer_uses_plaintext = uses_plaintext(sd);
+        renderer_starts++;
+    } else {
+        ctx->ass_renderer = NULL;
+        renderer_stops++;
+    }
+}
 
 #include "ass_color_functions.h"
 
@@ -577,12 +606,43 @@ static void test_rendered_offset_preserves_cached_positions(void)
     fixture_destroy(&f);
 }
 
+static void test_style_update_rebuilds_renderer_for_layout_change(void)
+{
+    struct fixture f;
+    fixture_init(&f);
+    f.opts.ass_enabled = true;
+    uint64_t flags = UPDATE_SUB_ASS_STYLE;
+    assert(control(&f.sd, SD_CTRL_UPDATE_OPTS, &flags) == CONTROL_OK);
+    assert(f.ctx.ass_renderer == &f.renderer);
+    assert(renderer_starts == 0 && renderer_stops == 0);
+    assert(!f.ctx.ass_configured && f.ctx.layout_change_pending);
+
+    f.shared_opts.ass_style_override[0] = ASS_STYLE_OVERRIDE_STRIP;
+    assert(control(&f.sd, SD_CTRL_UPDATE_OPTS, &flags) == CONTROL_OK);
+    assert(renderer_starts == 1 && renderer_stops == 1);
+    assert(f.ctx.renderer_uses_plaintext);
+
+    f.shared_opts.ass_style_override[0] = ASS_STYLE_OVERRIDE_NONE;
+    assert(control(&f.sd, SD_CTRL_UPDATE_OPTS, &flags) == CONTROL_OK);
+    assert(renderer_starts == 2 && renderer_stops == 2);
+    assert(!f.ctx.renderer_uses_plaintext);
+    assert(style_resets == 3 && track_destroys == 3 && track_inits == 3);
+    assert(library_destroys == 0 && library_inits == 0);
+
+    f.opts.ass_styles_file = "custom.ass";
+    assert(control(&f.sd, SD_CTRL_UPDATE_OPTS, &flags) == CONTROL_OK);
+    assert(library_destroys == 1 && library_inits == 1);
+    assert(track_destroys == 3 && track_inits == 3);
+    fixture_destroy(&f);
+}
+
 int main(void)
 {
     test_format_parity();
     test_conversion_bypass();
     test_static_color_updates();
     test_color_updates_without_output();
+    test_style_update_rebuilds_renderer_for_layout_change();
     test_rendered_offset_preserves_cached_positions();
     puts("ASS color packing contracts passed");
     return 0;

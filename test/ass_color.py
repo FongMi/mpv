@@ -46,6 +46,7 @@ def generate(root, output):
     source += function(converter, "mp_sub_bitmaps_bb")
     source += function(converter, "mp_sub_bitmaps_shift_y")
     source += function(ass, "mangle_colors")
+    source += function(ass, "uses_plaintext")
     source += function(ass, "control")
     render = function(ass, "get_bitmaps")
     start = render.index("    int changed;\n")

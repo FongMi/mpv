@@ -405,16 +405,16 @@ void sub_read_packets(struct dec_sub *sub, double video_pts, bool force,
     mp_mutex_unlock(&sub->lock);
 }
 
-// Redecode all cached packets if needed.
-// Used with UPDATE_SUB_HARD and UPDATE_SUB_FILT.
+static void redecode_cached_packets(struct dec_sub *sub)
+{
+    for (int n = sub->cached_pkt_pos; n < sub->num_cached_pkts; n++)
+        sub->sd->driver->decode(sub->sd, sub->cached_pkts[n]);
+}
+
 void sub_redecode_cached_packets(struct dec_sub *sub)
 {
     mp_mutex_lock(&sub->lock);
-    int index = sub->cached_pkt_pos;
-    while (index < sub->num_cached_pkts) {
-        sub->sd->driver->decode(sub->sd, sub->cached_pkts[index]);
-        ++index;
-    }
+    redecode_cached_packets(sub);
     mp_mutex_unlock(&sub->lock);
 }
 
@@ -545,16 +545,24 @@ int sub_control(struct dec_sub *sub, enum sd_ctrl cmd, void *arg)
     }
     case SD_CTRL_UPDATE_OPTS: {
         uint64_t flags = *(uint64_t *)arg;
+        int order = sub->order;
+        int old_ass_style = order >= 0
+            ? sub->shared_opts->ass_style_override[order] : 0;
         if (m_config_cache_update(sub->opts_cache))
             update_subtitle_speed(sub);
         m_config_cache_update(sub->shared_opts_cache);
-        propagate = true;
-        if (flags & UPDATE_SUB_HARD) {
-            // forget about the previous preload because
-            // UPDATE_SUB_HARD will cause a sub reinit
-            // that clears all preloaded sub packets
+        if (sub->sd->driver != &sd_ass || order < 0 ||
+            old_ass_style == sub->shared_opts->ass_style_override[order])
+            flags &= ~UPDATE_SUB_ASS_STYLE;
+        if (flags & (UPDATE_SUB_HARD | UPDATE_SUB_ASS_STYLE))
             sub->preload_attempted = false;
-        }
+
+        if (flags && sub->sd->driver->control)
+            r = sub->sd->driver->control(sub->sd, cmd, &flags);
+        // Replay the active cue before the renderer can see an empty track.
+        if (r == CONTROL_OK &&
+            (flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD | UPDATE_SUB_ASS_STYLE)))
+            redecode_cached_packets(sub);
         break;
     }
     default:
