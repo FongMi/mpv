@@ -49,6 +49,7 @@ struct sd_ass_priv {
     struct ass_track *ass_track;
     struct ass_track *shadow_track; // for --sub-ass=no rendering
     bool ass_configured;
+    bool renderer_uses_plaintext;
     struct {
         char *path;
         char *family;
@@ -162,6 +163,15 @@ static void configure_font_file(struct sd *sd)
     ctx->font_file.path = mp_get_user_path(ctx, sd->global, args[0]);
     ctx->font_file.family = talloc_strdup(ctx, family);
     ctx->font_file.index = index;
+}
+
+static bool font_file_family_changed(struct sd *sd)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+    char **args = sd->opts->sub_font_file;
+    return ctx->font_file.family && args && args[0] &&
+           (!args[1] || !args[2]) &&
+           strcmp(ctx->font_file.family, sd->opts->sub_style->font) != 0;
 }
 #endif
 
@@ -283,6 +293,12 @@ static void filters_init(struct sd *sd)
     }
 }
 
+static bool uses_plaintext(struct sd *sd)
+{
+    return !sd->opts->ass_enabled ||
+           sd->shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
+}
+
 static void enable_output(struct sd *sd, bool enable)
 {
     struct sd_ass_priv *ctx = sd->priv;
@@ -293,6 +309,7 @@ static void enable_output(struct sd *sd, bool enable)
         ctx->ass_renderer = NULL;
     } else {
         ctx->ass_renderer = ass_renderer_init(ctx->ass_library);
+        ctx->renderer_uses_plaintext = uses_plaintext(sd);
 
         struct osd_style_opts style = subtitle_style(sd);
         mp_ass_configure_fonts(ctx->ass_renderer, &style, sd->global, sd->log);
@@ -303,25 +320,20 @@ static void enable_output(struct sd *sd, bool enable)
             MP_WARN(sd, "Could not load subtitle font file '%s' at index %d.\n",
                     ctx->font_file.path, ctx->font_file.index);
 #endif
+        ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit,
+                             sd->opts->sub_bitmap_max_size);
     }
 }
 
-static void assobjects_init(struct sd *sd)
+static void ass_tracks_init(struct sd *sd)
 {
     struct sd_ass_priv *ctx = sd->priv;
     struct mp_subtitle_opts *opts = sd->opts;
     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
 
-    ctx->ass_library = mp_ass_init(sd->global, sd->opts->sub_style, sd->log);
-    ass_set_extract_fonts(ctx->ass_library, opts->use_embedded_fonts);
-
-    add_subtitle_fonts(sd);
-#ifdef LIBASS_HAS_FONT_FILE
-    configure_font_file(sd);
-#endif
-
-    if (shared_opts->ass_style_override[sd->order])
-        ass_set_style_overrides(ctx->ass_library, opts->ass_style_override_list);
+    ass_set_style_overrides(ctx->ass_library,
+        shared_opts->ass_style_override[sd->order] ? opts->ass_style_override_list
+                                                   : NULL);
 
     ctx->ass_track = ass_new_track(ctx->ass_library);
     ctx->ass_track->track_type = TRACK_TYPE_ASS;
@@ -349,17 +361,37 @@ static void assobjects_init(struct sd *sd)
 #if LIBASS_VERSION >= 0x01703010
     ass_configure_prune(ctx->ass_track, sd->opts->ass_prune_delay * 1000.0);
 #endif
+}
 
+static void ass_tracks_destroy(struct sd_ass_priv *ctx)
+{
+    ass_free_track(ctx->ass_track);
+    ass_free_track(ctx->shadow_track);
+}
+
+static void assobjects_init(struct sd *sd)
+{
+    struct sd_ass_priv *ctx = sd->priv;
+
+    ctx->ass_library = mp_ass_init(sd->global, sd->opts->sub_style, sd->log);
+    ass_set_extract_fonts(ctx->ass_library, sd->opts->use_embedded_fonts);
+
+    add_subtitle_fonts(sd);
+#ifdef LIBASS_HAS_FONT_FILE
+    configure_font_file(sd);
+#endif
+
+    ass_tracks_init(sd);
+    // Rebuilding tracks must not add the same embedded fonts to the library.
+    ass_set_extract_fonts(ctx->ass_library, false);
     enable_output(sd, true);
-    ass_set_cache_limits(ctx->ass_renderer, sd->opts->sub_glyph_limit, sd->opts->sub_bitmap_max_size);
 }
 
 static void assobjects_destroy(struct sd *sd)
 {
     struct sd_ass_priv *ctx = sd->priv;
 
-    ass_free_track(ctx->ass_track);
-    ass_free_track(ctx->shadow_track);
+    ass_tracks_destroy(ctx);
     enable_output(sd, false);
     TA_FREEP(&ctx->font_file.path);
     TA_FREEP(&ctx->font_file.family);
@@ -893,8 +925,7 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
     struct sd_ass_priv *ctx = sd->priv;
     struct mp_subtitle_opts *opts = sd->opts;
     struct mp_subtitle_shared_opts *shared_opts = sd->shared_opts;
-    bool no_ass = !opts->ass_enabled ||
-        shared_opts->ass_style_override[sd->order] == ASS_STYLE_OVERRIDE_STRIP;
+    bool no_ass = uses_plaintext(sd);
     bool converted = (ctx->is_converted && !lavc_conv_is_styled(ctx->converter)) || no_ass;
     ASS_Track *track = no_ass ? ctx->shadow_track : ctx->ass_track;
     ASS_Renderer *renderer = ctx->ass_renderer;
@@ -1280,15 +1311,32 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
         if (flags & UPDATE_SUB_FILT) {
             filters_destroy(sd);
             filters_init(sd);
-            ctx->clear_once = true; // allow reloading on seeks
-            reset(sd);
         }
-        if (flags & UPDATE_SUB_HARD) {
-            // ass_track will be recreated, so clear duplicate cache
+        if (flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD | UPDATE_SUB_ASS_STYLE)) {
             ctx->clear_once = true;
             reset(sd);
+        }
+        bool recreate_objects = flags & UPDATE_SUB_HARD;
+        if (!recreate_objects && (flags & UPDATE_SUB_ASS_STYLE)) {
+            // A styles file can supply fonts when overrides are enabled.
+            recreate_objects = !!sd->opts->ass_styles_file;
+#ifdef LIBASS_HAS_FONT_FILE
+            recreate_objects = recreate_objects || font_file_family_changed(sd);
+#endif
+        }
+        if (recreate_objects) {
             assobjects_destroy(sd);
             assobjects_init(sd);
+        } else if (flags & UPDATE_SUB_ASS_STYLE) {
+            // Plaintext and ASS use different libass shaping features.
+            bool recreate_renderer = ctx->ass_renderer &&
+                ctx->renderer_uses_plaintext != uses_plaintext(sd);
+            if (recreate_renderer)
+                enable_output(sd, false);
+            ass_tracks_destroy(ctx);
+            ass_tracks_init(sd);
+            if (recreate_renderer)
+                enable_output(sd, true);
         }
         ctx->ass_configured = false; // ass always needs to be reconfigured
         ctx->color_mangle_changed = true;
