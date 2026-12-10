@@ -630,7 +630,8 @@ filter_options = executable('filter-options', ['filter_options.c', filter_option
 test('filter-options', filter_options)
 
 vo_decoder_flush_header = custom_target('vo-decoder-flush-functions',
-    input: files('../player/playloop.c', '../video/out/vo.c', '../video/out/vo.h'),
+    input: files('../player/playloop.c', '../video/decode/vd_lavc.c',
+                 '../video/out/vo.c', '../video/out/vo.h'),
     depend_files: files('vo_android_frame.py'),
     output: ['vo_decoder_flush_functions.h', 'vo_decoder_flush_types.h'],
     command: [python, files('vo_decoder_flush.py'), '--generate', '@OUTPUT0@'])
