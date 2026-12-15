@@ -34,6 +34,7 @@ typedef pthread_mutex_t mp_mutex;
 static char error_log[512];
 #define MP_ERR(p, ...) ((void)(p), snprintf(error_log, sizeof(error_log), __VA_ARGS__))
 #define MP_INFO(p, ...) ((void)(p))
+#define MP_VERBOSE(p, ...) printf(__VA_ARGS__)
 struct pl_hook_par;
 static void grow_source_parameters(void *address, int count)
 {
@@ -95,7 +96,14 @@ static enum pl_field pl_field_other(enum pl_field field)
 enum pl_source_peak_status { PL_SOURCE_PEAK_UNSUPPORTED = -2,
     PL_SOURCE_PEAK_ERROR = -1, PL_SOURCE_PEAK_PENDING, PL_SOURCE_PEAK_READY };
 struct mp_pass_perf { int count; };
-typedef void *pl_tex;
+typedef const struct pl_fmt {
+    const char *name;
+    size_t internal_size;
+} *pl_fmt;
+typedef struct pl_tex {
+    int pixel;
+    struct { pl_fmt format; } params;
+} *pl_tex;
 typedef void *pl_gpu;
 
 #define HAVE_GL 1
@@ -113,6 +121,7 @@ struct pl_opengl_wrap_params {
     bool external_yuv;
 };
 static struct pl_opengl_wrap_params wrapped;
+static struct pl_tex wrapped_tex;
 static int wrapper_destroys;
 #define ra_is_gl(ra) (!(ra)->uses_pl)
 #define pl_opengl_get(gpu) (gpu)
@@ -129,7 +138,7 @@ static pl_tex pl_opengl_wrap(pl_gpu gpu, const struct pl_opengl_wrap_params *par
 {
     assert(gpu);
     wrapped = *params;
-    return &wrapped;
+    return &wrapped_tex;
 }
 typedef void *pl_shader;
 struct mp_motion;
@@ -160,7 +169,10 @@ struct mp_image {
     struct mp_image_params params;
     struct ra_tex texture;
     void *priv;
-    int imgfmt, pixel_id, retries, num_planes, fields;
+    int imgfmt, retries, num_planes, fields;
+    struct pl_tex plane;
+    struct ra_hwdec *hw_device_ref;
+    struct ra_hwdec_surface *surface;
     double pts, pkt_duration;
     struct mp_image *enhancement_layer;
     bool consumed;
@@ -195,14 +207,19 @@ struct ra { bool uses_pl; };
 struct ra_ctx { struct ra *ra; };
 struct ra_hwdec_mapper_driver { bool map_on_reset, consumes_source; };
 struct ra_hwdec_driver { const struct ra_hwdec_mapper_driver *mapper; };
-struct ra_hwdec { struct ra *ra; const struct ra_hwdec_driver *driver; };
+enum { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_BL, HWDEC_ROLE_DOVI_EL };
+struct ra_hwdec {
+    struct ra *ra;
+    const struct ra_hwdec_driver *driver;
+    int role;
+};
 struct timer_pool { int unused; };
 struct gl_next_opts { int motion_fps; };
 struct fixture_options { struct { int num_hooks; const void *peak_detect_params; } params; };
 struct mppl_video {
     void *gpu, *stats;
     void *source_peak, *rr;
-    uint64_t source_epoch;
+    uint64_t source_epoch, dovi_fel_rendered;
     uint64_t source_ids[16];
     char *source_lut_path;
     int source_lut_type, source_srgb_power22;
@@ -221,7 +238,7 @@ struct mppl_video {
     int num_source_frames;
     bool hwdec_map_failed, flush_cache;
     bool queue_fields;
-    bool recycle_hwdec_snapshots;
+    bool point_hwdec;
     uint64_t last_id, last_source_id, reset_map_failed_id;
     bool want_seek_reset, want_reset;
     double queue_pts[VO_MAX_REQ_FRAMES];
@@ -412,7 +429,7 @@ static pl_tex owned_copies[128];
 static void pl_tex_destroy(void *gpu, pl_tex *tex)
 {
     (void)gpu;
-    if (*tex == &wrapped) {
+    if (*tex == &wrapped_tex) {
         wrapper_destroys++;
         *tex = NULL;
         return;
@@ -431,6 +448,7 @@ static void pl_tex_destroy(void *gpu, pl_tex *tex)
 
 static void ra_hwdec_mapper_unmap(struct ra_hwdec_mapper *mapper)
 {
+    mapper->surface = NULL;
     if (mapper->src) {
         calls.unmaps++;
         mapper->src = NULL;
@@ -509,6 +527,7 @@ static int ra_hwdec_mapper_map(struct ra_hwdec_mapper *mapper,
     }
     mapper->dst_params.imgfmt = image->num_planes == 2
         ? IMGFMT_YUV420P : IMGFMT_RGB0;
+    mapper->surface = image->surface;
     mapper->dst_params_ready = true;
     return 0;
 }
@@ -605,7 +624,7 @@ static void note_hwdec_map_error(struct mppl_video *p, int result, const char *o
 static int ra_hwdec_mapper_begin_access(struct ra_hwdec_mapper *mapper)
 {
     assert(mapper->src);
-    mapper->src->texture.priv = &mapper->src->pixel_id;
+    mapper->src->texture.priv = &mapper->src->plane;
     for (int i = 0; i < MP_ARRAY_SIZE(mapper->tex); i++)
         mapper->tex[i] = &mapper->src->texture;
     accesses++;
@@ -655,35 +674,54 @@ static void *pl_dispatch_create(void *log, pl_gpu gpu)
     (void)gpu;
     return (void *)1;
 }
+
+static bool copy_fel_snapshot_planes(struct mppl_video *p,
+                                     struct hwdec_slot *slot,
+                                     const struct pl_frame *source,
+                                     struct pl_frame *out)
+{
+    // This fixture models a GPU without split storage images.
+    assert(source->repr.bits.sample_depth == 10 && source->repr.bits.color_depth == 10);
+    return false;
+}
+
 static bool copy_hwdec_plane(pl_gpu gpu, void *dispatch, pl_tex src,
-                              int components, pl_tex *out)
+                             int components, bool raw_unorm, pl_tex *out)
 {
     (void)gpu;
     assert(dispatch && src && components >= 1 && components <= 4);
     if (++copy_calls == fail_copy_at)
         return false;
+    static const struct pl_fmt rgba16 = {"rgba16", 8};
+    struct pl_tex copy = {
+        .pixel = src->pixel,
+        .params.format = raw_unorm ? &rgba16 : NULL,
+    };
     for (int n = 0; *out && n < MP_ARRAY_SIZE(owned_copies); n++) {
         if (owned_copies[n] == *out) {
-            *(int *)*out = *(int *)src;
+            **out = copy;
             return true;
         }
     }
-    int *pixel = malloc(sizeof(*pixel));
-    assert(pixel);
-    *pixel = *(int *)src;
-    for (int n = 0; n < 128; n++) {
+    pl_tex tex = malloc(sizeof(*tex));
+    assert(tex);
+    *tex = copy;
+    for (int n = 0; n < MP_ARRAY_SIZE(owned_copies); n++) {
         if (!owned_copies[n]) {
-            owned_copies[n] = pixel;
+            owned_copies[n] = tex;
             live_copies++;
-            *out = pixel;
+            *out = tex;
             return true;
         }
     }
     abort();
 }
-static struct ra_hwdec *ra_hwdec_get(struct ra_hwdec **ctx, int format)
+static struct ra_hwdec *ra_hwdec_get_for_image(struct ra_hwdec **ctx,
+                                                const struct mp_image *image)
 {
-    return format == -12345 ? NULL : *ctx;
+    if (image->hw_device_ref)
+        return image->hw_device_ref;
+    return image->imgfmt == -12345 ? NULL : *ctx;
 }
 static bool hwdec_driver_uses_deferred_dst_params(
     struct mppl_video *p, const struct ra_hwdec_mapper_driver *driver)
@@ -1031,7 +1069,7 @@ static void test_wrap_ra_tex(void)
         tex.params.external_yuv = raw;
         tex.framebuffer = raw ? 0 : 11;
         pl_tex out = gpu_ctx_wrap_ra_tex(&ra, &ra, &tex);
-        assert(out == &wrapped && wrapped.external_yuv == (bool)raw);
+        assert(out == &wrapped_tex && wrapped.external_yuv == (bool)raw);
         assert(wrapped.width == 1920 && wrapped.height == 1080);
         assert(wrapped.iformat == 5 && wrapped.texture == 7 &&
                wrapped.target == 9 && wrapped.framebuffer == tex.framebuffer);
@@ -1039,7 +1077,7 @@ static void test_wrap_ra_tex(void)
         assert(!out && wrapper_destroys == raw + 1);
     }
     ra.uses_pl = true;
-    tex.priv = &wrapped;
+    tex.priv = &wrapped_tex;
     pl_tex out = gpu_ctx_wrap_ra_tex(&ra, &ra, &tex);
     assert(out == tex.priv);
     gpu_ctx_unwrap_ra_tex(&ra, &ra, &out);
@@ -1066,7 +1104,7 @@ static void test_aspect(struct mppl_video *p, struct ra_hwdec *hwdec)
     mapper->dst_params.h = 1088;
     mapper->dst_params.crop.x1 = 1920;
     mapper->dst_params.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
-    int texture;
+    struct pl_tex texture = {0};
     slot.tex[0] = &texture;
 
     // Ratio changes reconfigure the queue while the same output is mapped.
@@ -1675,7 +1713,7 @@ static struct mp_image *new_snapshot_frame(struct vo *vo, int pixel)
     assert(image && fp);
     *image = (struct mp_image) {
         .params = original, .priv = fp, .imgfmt = IMGFMT_MEDIACODEC,
-        .pixel_id = pixel, .num_planes = 1,
+        .plane.pixel = pixel, .num_planes = 1,
     };
     fp->p = vo->priv;
     fp->motion_id = (uint64_t)pixel;
@@ -1704,16 +1742,16 @@ static void test_snapshot_lifecycle(void)
     // More queued sources than the native mapper's three retained slots.
     for (int n = 0; n < 5; n++) {
         struct frame_priv *fp = images[n]->priv;
-        assert(*(int *)fp->source->snapshot.frame.planes[0].texture == 100 + n);
+        assert(fp->source->snapshot.frame.planes[0].texture->pixel == 100 + n);
         assert(preload_deferred_hwdec_frame(&p, fp, images[n]) == 1);
     }
     assert(calls.maps == before + 5);
     // The legacy mapper may return success with the latest pixels for consumed A.
     stale_success = true;
     assert(ra_hwdec_mapper_map(p.hwdec.mapper, images[0]) == 0);
-    assert(p.hwdec.mapper->src->pixel_id == 104);
-    assert(*(int *)((struct frame_priv *)images[0]->priv)
-                       ->source->snapshot.frame.planes[0].texture == 100);
+    assert(p.hwdec.mapper->src->plane.pixel == 104);
+    assert(((struct frame_priv *)images[0]->priv)
+                       ->source->snapshot.frame.planes[0].texture->pixel == 100);
     stale_success = false;
     ra_hwdec_mapper_unmap(p.hwdec.mapper);
     for (int n = 0; n < 5; n++)
@@ -1723,6 +1761,10 @@ static void test_snapshot_lifecycle(void)
 
     struct mp_image *bl = new_snapshot_frame(&vo, 201);
     struct mp_image *el = new_snapshot_frame(&vo, 202);
+    struct ra_hwdec base = {.ra = &ra, .driver = &driver, .role = HWDEC_ROLE_DOVI_BL};
+    struct ra_hwdec extra = {.ra = &ra, .driver = &driver, .role = HWDEC_ROLE_DOVI_EL};
+    bl->hw_device_ref = &base;
+    el->hw_device_ref = &extra;
     bl->enhancement_layer = el;
     el->retries = 1;
     struct frame_priv *fp = bl->priv;
@@ -1732,8 +1774,9 @@ static void test_snapshot_lifecycle(void)
     int copies = copy_calls;
     assert(preload_deferred_hwdec_frame(&p, fp, bl) == 1);
     assert(copy_calls == copies + 1); // No second BL copy or consume.
-    assert(*(int *)fp->source->snapshot.frame.planes[0].texture == 201);
-    assert(*(int *)fp->source->el_snapshot.frame.planes[0].texture == 202);
+    assert(fp->hwdec == &base && fp->el_hwdec == &extra);
+    assert(fp->source->snapshot.frame.planes[0].texture->pixel == 201);
+    assert(fp->source->el_snapshot.frame.planes[0].texture->pixel == 202);
     clear_pending_frame(&p);
     assert(!p.pending_frame && live_copies == 2);
     clear_source_frames(&p);
@@ -1789,7 +1832,7 @@ static void test_snapshot_lifecycle(void)
     fp = bl->priv;
     assert(preload_deferred_hwdec_frame(&p, fp, bl) == 1);
     assert(fp->source->snapshot.ready &&
-           *(int *)fp->source->snapshot.frame.planes[0].texture == 501);
+           fp->source->snapshot.frame.planes[0].texture->pixel == 501);
     before = calls.maps;
     assert(preload_deferred_hwdec_frame(&p, fp, bl) == 1);
     assert(calls.maps == before);
@@ -1804,6 +1847,104 @@ static void test_snapshot_lifecycle(void)
     puts("gpu-next snapshot identity, partial copy and pending lifecycle passed");
 }
 
+static void release_surface(struct ra_hwdec_surface *surface)
+{
+    assert(surface->retained);
+    surface->retained = false;
+}
+
+static void test_direct_surface(void)
+{
+    struct ra ra = {.uses_pl = true};
+    struct ra_ctx ctx = {.ra = &ra};
+    const struct ra_hwdec_mapper_driver mapper = {.consumes_source = true};
+    const struct ra_hwdec_driver driver = {.mapper = &mapper};
+    struct ra_hwdec hwdec = {.ra = &ra, .driver = &driver};
+    struct mppl_video p = {.ra_ctx = &ctx, .hwdec_ctx = &hwdec};
+    struct vo vo = {.priv = &p};
+    struct ra_hwdec_surface surfaces[4] = {0};
+    struct mp_image *images[4];
+    int before = copy_calls;
+    for (int n = 0; n < 4; n++) {
+        struct mp_image *image = images[n] = new_snapshot_frame(&vo, 1200 + n);
+        struct frame_priv *fp = image->priv;
+        surfaces[n].release = release_surface;
+        image->surface = &surfaces[n];
+        // Start with multi-frame sampling, then fill both direct slots.
+        p.point_hwdec = n > 0;
+        if (n == 2) {
+            image->retries = 1;
+            assert(preload_deferred_hwdec_frame(&p, fp, image) == RA_HWDEC_MAP_RETRY);
+            assert(surfaces[1].retained && !surfaces[2].retained);
+        }
+        assert(preload_deferred_hwdec_frame(&p, fp, image) == 1);
+        struct hwdec_snapshot *snapshot = &fp->source->snapshot;
+        assert(snapshot->ready && !p.hwdec.owner);
+        bool direct = n == 1 || n == 2;
+        assert(surfaces[n].retained == direct);
+        assert((snapshot->frame.planes[0].texture == &fp->source->image->plane)
+               == direct);
+        assert(snapshot->frame.planes[0].texture->pixel == 1200 + n);
+        int maps = calls.maps;
+        assert(preload_deferred_hwdec_frame(&p, fp, image) == 1);
+        assert(calls.maps == maps);
+    }
+    assert(p.hwdec.retained_surfaces == 2 && copy_calls == before + 2);
+    // Queue and source-cache references can disappear in either order.
+    p.point_hwdec = false;
+    free_frame(images[1]);
+    assert(surfaces[1].retained);
+    clear_source_frames(&p);
+    assert(!surfaces[1].retained && surfaces[2].retained);
+    free_frame(images[0]);
+    free_frame(images[2]);
+    free_frame(images[3]);
+    assert(!surfaces[2].retained && !p.hwdec.retained_surfaces);
+    assert(!p.hwdec.snapshot_spares[0] && !live_copies);
+    slot_uninit(&p, &p.hwdec);
+}
+
+static void test_direct_snapshot_format(void)
+{
+    struct ra ra = {.uses_pl = true};
+    struct ra_ctx ctx = {.ra = &ra};
+    struct ra_hwdec hwdec = {.ra = &ra};
+    struct mppl_video p = {.ra_ctx = &ctx};
+    struct vo vo = {.priv = &p};
+    const struct {
+        int system, depth;
+        bool preserve, unorm;
+    } cases[] = {
+        {PL_COLOR_SYSTEM_BT_709, 8, true, true},
+        {PL_COLOR_SYSTEM_BT_709, 10, true, true},
+        {PL_COLOR_SYSTEM_BT_709, 16, true, false},
+        {PL_COLOR_SYSTEM_BT_709, 8, false, false},
+        {PL_COLOR_SYSTEM_DOLBYVISION, 10, true, false},
+    };
+    for (int n = 0; n < MP_ARRAY_SIZE(cases); n++) {
+        struct mp_image *image = new_snapshot_frame(&vo, 1300 + n);
+        struct ra_hwdec_surface surface = {0};
+        image->surface = &surface;
+        assert(slot_preload(&p, &p.hwdec, &hwdec, image, image, true) == 1);
+        struct ra_hwdec_mapper *mapper = p.hwdec.mapper;
+        mapper->dst_params.repr.sys = cases[n].system;
+        mapper->dst_params.repr.bits = (struct pl_bit_encoding){
+            cases[n].depth, cases[n].depth, 0,
+        };
+        mapper->dst_params_preserve_repr = cases[n].preserve;
+        struct hwdec_snapshot snapshot = {0};
+        assert(snapshot_hwdec_frame(&p, &p.hwdec, &hwdec, image, image,
+                                    true, &snapshot) == 1);
+        assert(!snapshot.surface && !surface.retained);
+        pl_tex tex = snapshot.frame.planes[0].texture;
+        assert((tex->params.format != NULL) == cases[n].unorm);
+        retire_hwdec_snapshot(&p, &p.hwdec, &snapshot);
+        free_frame(image);
+    }
+    slot_uninit(&p, &p.hwdec);
+    assert(!live_copies);
+}
+
 static void test_snapshot_reuse(void)
 {
     struct ra ra = {.uses_pl = true};
@@ -1812,18 +1953,18 @@ static void test_snapshot_reuse(void)
     const struct ra_hwdec_driver driver = {.mapper = &mapper};
     struct ra_hwdec hwdec = {.ra = &ra, .driver = &driver};
     struct mppl_video p = {
-        .ra_ctx = &ctx, .hwdec_ctx = &hwdec, .recycle_hwdec_snapshots = true,
+        .ra_ctx = &ctx, .hwdec_ctx = &hwdec, .point_hwdec = true,
     };
     struct vo vo = {.priv = &p};
     struct mp_image *old = new_snapshot_frame(&vo, 901);
     struct frame_priv *fp = old->priv;
     assert(preload_deferred_hwdec_frame(&p, fp, old) == 1);
     pl_tex texture = fp->source->snapshot.frame.planes[0].texture;
-    assert(texture && *(int *)texture == 901);
+    assert(texture && texture->pixel == 901);
 
     prune_source_frames(&p, &(struct vo_frame){.frame_id = 902, .num_frames = 1});
     assert(!p.hwdec.snapshot_spares[0] && live_copies == 1);
-    assert(*(int *)texture == 901);
+    assert(texture->pixel == 901);
     free_frame(old);
     assert(p.hwdec.snapshot_spares[0] == texture && live_copies == 1);
 
@@ -1831,7 +1972,7 @@ static void test_snapshot_reuse(void)
     fp = next->priv;
     assert(preload_deferred_hwdec_frame(&p, fp, next) == 1);
     assert(fp->source->snapshot.frame.planes[0].texture == texture);
-    assert(*(int *)texture == 902 && !p.hwdec.snapshot_spares[0] && live_copies == 1);
+    assert(texture->pixel == 902 && !p.hwdec.snapshot_spares[0] && live_copies == 1);
     free_frame(next);
     clear_source_frames(&p);
     slot_uninit(&p, &p.hwdec);
@@ -1842,8 +1983,8 @@ static void test_snapshot_metadata(void)
 {
     struct ra ra = {.uses_pl = true};
     struct ra_ctx ctx = {.ra = &ra};
-    struct ra_hwdec hwdec = {.ra = &ra};
-    struct mppl_video p = {.ra_ctx = &ctx};
+    struct ra_hwdec hwdec = {.ra = &ra, .role = HWDEC_ROLE_DOVI_BL};
+    struct mppl_video p = {.ra_ctx = &ctx, .point_hwdec = true};
     struct vo vo = {.priv = &p};
     struct mp_image *bl = new_snapshot_frame(&vo, 701);
     struct mp_image *el = new_snapshot_frame(&vo, 702);
@@ -1853,7 +1994,9 @@ static void test_snapshot_metadata(void)
     fp->source = get_source_frame(&p, bl, fp->motion_id);
     struct hwdec_snapshot *snapshots[] = {&fp->source->snapshot, &fp->source->el_snapshot};
     const int raw_map[] = {2, 0, 1, -1}; // CR, Y, CB, NONE; not RGB.
+    struct ra_hwdec_surface surfaces[2] = {0};
     for (int n = 0; n < 2; n++) {
+        images[n]->surface = &surfaces[n];
         images[n]->params.repr.dovi = images[n];
         images[n]->params.color.hdr.max_luma = (float)(1000 + n);
         assert(slot_preload(&p, slots[n], &hwdec, bl, images[n], true) == 1);
@@ -1875,7 +2018,9 @@ static void test_snapshot_metadata(void)
         assert(snapshot_hwdec_frame(&p, slots[n], &hwdec, bl, images[n],
                                     true, snapshots[n]) == 1);
         const struct hwdec_snapshot *snapshot = snapshots[n];
+        assert(!surfaces[n].retained && !snapshot->surface);
         assert(snapshot->ready && snapshot->mapped_coordinates);
+        assert((snapshot->frame.planes[0].texture->params.format != NULL) == (n == 0));
         assert(snapshot->params.w == 2048 + n && snapshot->params.h == 1088 + n);
         assert(snapshot->params.crop.x0 == 4 + n &&
                snapshot->params.crop.y1 == 1086);
@@ -1892,7 +2037,7 @@ static void test_snapshot_metadata(void)
         assert(snapshot->frame.color.hdr.max_luma == (float)(1000 + n));
         assert(snapshot->frame.chroma_location ==
                (n ? PL_CHROMA_CENTER : PL_CHROMA_LEFT));
-        assert(*(int *)snapshot->frame.planes[0].texture == 701 + n);
+        assert(snapshot->frame.planes[0].texture->pixel == 701 + n);
     }
     // Non-override path sorts actual component offsets and permits guessed repr.
     struct pl_frame described;
@@ -1923,9 +2068,9 @@ static void test_pending_queue_entry(void)
     const uint64_t high = (UINT64_C(1) << 40) + 123;
     for (int mode = 0; mode < 4; mode++) {
         struct mppl_video p = {.ra_ctx = &ctx, .hwdec_ctx = &hwdec};
-            struct mp_image bl = {.params = original, .pixel_id = 601,
+        struct mp_image bl = {.params = original, .plane.pixel = 601,
                               .num_planes = 1};
-        struct mp_image el = {.params = original, .pixel_id = 602,
+        struct mp_image el = {.params = original, .plane.pixel = 602,
                               .num_planes = 1, .retries = 1};
         bl.enhancement_layer = &el;
         struct mp_image *images[] = {&bl, &bl};
@@ -1965,8 +2110,8 @@ static void test_pending_queue_entry(void)
         assert(queue_frame(&p, &frame, 1, false, false, false) == 1);
         fp = queued_frame.frame_data->priv;
         assert(fp->source == source && copy_calls == copies + 1);
-        assert(*(int *)source->snapshot.frame.planes[0].texture == 601);
-        assert(*(int *)source->el_snapshot.frame.planes[0].texture == 602);
+        assert(source->snapshot.frame.planes[0].texture->pixel == 601);
+        assert(source->el_snapshot.frame.planes[0].texture->pixel == 602);
         assert(bl.buffer->consumed && el.buffer->consumed);
         assert(!p.pending_frame && p.last_id == high + 1);
         assert(queue_pushes == pushes + 1 && queued_frame.duration == 0);
@@ -2010,7 +2155,7 @@ static void test_source_cache_reset(void)
             assert(queue_frame(&p, &frame, n, false, false, false) == 1);
         struct frame_priv *first = queued_frame.frame_data->priv;
         struct source_frame *source = first->source;
-        assert(*(int *)source->snapshot.frame.planes[0].texture == 800);
+        assert(source->snapshot.frame.planes[0].texture->pixel == 800);
         assert(release_requests == 5 && !stale_reuses && live_copies == 5);
         update_motion_options(&p); // Actual production reset drops every queue entry.
         assert(!num_queued_frames && !p.last_id && live_copies == 5);
@@ -2018,12 +2163,12 @@ static void test_source_cache_reset(void)
         assert(queue_frame(&p, &frame, 0, false, false, false) == 1);
         first = queued_frame.frame_data->priv;
         assert(first->source == source && source->references == 2);
-        assert(*(int *)source->snapshot.frame.planes[0].texture == 800);
+        assert(source->snapshot.frame.planes[0].texture->pixel == 800);
         assert(release_requests == 5 && !stale_reuses);
 
         // The model must expose stale-success if the owner really consumes A twice.
         assert(ra_hwdec_mapper_map(p.hwdec.mapper, images[0]) == 0);
-        assert(p.hwdec.mapper->src->pixel_id == 804);
+        assert(p.hwdec.mapper->src->plane.pixel == 804);
         assert(stale_reuses == 1 && release_requests == 6);
         ra_hwdec_mapper_unmap(p.hwdec.mapper);
 
@@ -2112,10 +2257,10 @@ static void test_capture_selector(void)
 
     // Real owned allocations make missing either cleanup observable.
     for (int legacy = 0; legacy < 2; legacy++) {
-        int pixel = 77;
-        assert(copy_hwdec_plane(p.gpu, (void *)1, &pixel, 4,
+        struct pl_tex pixel = {.pixel = 77};
+        assert(copy_hwdec_plane(p.gpu, (void *)1, &pixel, 4, false,
                                 &fp.motion_texture));
-        assert(copy_hwdec_plane(p.gpu, (void *)1, &pixel, 4,
+        assert(copy_hwdec_plane(p.gpu, (void *)1, &pixel, 4, false,
                                 &fp.motion_frame.texture));
         assert(live_copies == 2);
         capture_result = MP_MOTION_ERROR;
@@ -2810,6 +2955,8 @@ int main(void)
     test_motion_cadence(120, 120, 60, 0.5, false, 180);
     test_snapshot_lifecycle();
     test_snapshot_reuse();
+    test_direct_surface();
+    test_direct_snapshot_format();
     test_decoder_flush();
     test_pending_queue_entry();
     test_source_cache_reset();

@@ -16,12 +16,15 @@
 #include <unistd.h>
 
 #include <android/data_space.h>
+#include <libavutil/buffer.h>
 #include <libplacebo/vulkan.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/io.h"
+#include "osdep/timer.h"
 #include "video/out/gpu/context.h"
 #include "video/out/gpu/hwdec.h"
 #include "video/out/placebo/ra_pl.h"
@@ -33,13 +36,28 @@
 
 #define FRAME_COUNT 3
 #define INPUT_CACHE_SIZE 8
+static_assert(FRAME_COUNT > RA_HWDEC_MAX_RETAINED_SURFACES, "");
 
-// libplacebo may request nearest sampling even for a 1:1 plane read.
-// Both sample modes must work with the same immutable chroma conversion.
-static const VkFormatFeatureFlags required_sampling_features =
-    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-    VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT;
+static bool supports_direct_sampling(VkFormatFeatureFlags features)
+{
+    VkFormatFeatureFlags required =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((features & required) != required)
+        return false;
+
+    // libplacebo may request either nearest or linear sampling. Newer
+    // versions pair each filter with its own conversion and image view.
+    if (features &
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT)
+        return true;
+#ifdef PL_HAVE_VULKAN_YCBCR_COUPLED_FILTERS
+    return features &
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+#else
+    return false;
+#endif
+}
 
 struct source_config {
     AHardwareBuffer_Desc desc;
@@ -47,7 +65,7 @@ struct source_config {
     AImageCropRect crop;
     int sample_depth;
     VkFilter chroma_filter;
-    bool raw_dovi;
+    bool raw_yuv;
 };
 
 struct vk_input {
@@ -68,8 +86,10 @@ struct vk_input {
 };
 
 struct vk_frame {
+    struct ra_hwdec_surface surface;
+    struct aimagereader_vk_direct *owner;
     VkSemaphore acquire;
-    VkSemaphore release;
+    pl_vulkan_sem release; // value is zero for binary, next signal for timeline
     AImage *source_image;
     struct mp_image *source_frame;
     struct vk_input *input;
@@ -88,7 +108,8 @@ struct cached_acquire {
     FUNCTION(CreateSemaphore) \
     FUNCTION(DestroyImage) \
     FUNCTION(DestroySemaphore) \
-    FUNCTION(FreeMemory)
+    FUNCTION(FreeMemory) \
+    FUNCTION(WaitSemaphores)
 
 struct aimagereader_vk_direct {
     struct mp_log *log;
@@ -126,9 +147,12 @@ struct aimagereader_vk_direct {
     uint64_t acquire_sem_cached;
     uint64_t acquire_cache_stalls;
     uint64_t acquire_sem_destroyed;
+    uint64_t early_releases;
+    int peak_images;
+    uint64_t timeline_waits;
+    uint64_t gpu_finishes;
+    int64_t gpu_finish_ns;
 };
-
-static bool finish_frame(struct aimagereader_vk_direct *p, struct vk_frame *frame);
 
 static bool vk_success(struct aimagereader_vk_direct *p, VkResult result,
                        const char *operation)
@@ -287,16 +311,12 @@ bool aimagereader_vk_direct_available(struct ra_ctx *ra_ctx, struct mp_log *log)
                            "vkGetAndroidHardwareBufferPropertiesANDROID");
 }
 
-static VkSemaphore create_binary_semaphore(struct aimagereader_vk_direct *p,
-                                           bool export_sync_fd)
+static VkSemaphore create_semaphore(struct aimagereader_vk_direct *p,
+                                    const void *next)
 {
-    VkExportSemaphoreCreateInfo export_info = {
-        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-    };
     VkSemaphoreCreateInfo semaphore_info = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        .pNext = export_sync_fd ? &export_info : NULL,
+        .pNext = next,
     };
     VkSemaphore semaphore = VK_NULL_HANDLE;
     if (p->CreateSemaphore(p->device, &semaphore_info, NULL, &semaphore) !=
@@ -359,17 +379,46 @@ static VkSemaphore take_acquire_semaphore(struct aimagereader_vk_direct *p)
         return semaphore;
     }
 
-    semaphore = create_binary_semaphore(p, false);
+    semaphore = create_semaphore(p, NULL);
     if (semaphore)
         p->acquire_sem_created++;
     return semaphore;
+}
+
+static bool init_release_semaphore(struct aimagereader_vk_direct *p,
+                                   struct vk_frame *frame)
+{
+    if (p->release_sync_fd) {
+        VkExportSemaphoreCreateInfo export_info = {
+            .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        frame->release.sem = create_semaphore(p, &export_info);
+        if (frame->release.sem)
+            return true;
+        mp_verbose(p->log, "Cannot create exportable release semaphore\n");
+        p->release_sync_fd = false;
+    }
+
+    // Without a sync fd the CPU must wait before returning the image. Use
+    // the signal for this ownership transfer, independent of other GPU work.
+    VkSemaphoreTypeCreateInfo type = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+    };
+    frame->release.sem = create_semaphore(p, &type);
+    frame->release.value = 1;
+    if (frame->release.sem)
+        return true;
+    mp_err(p->log, "Failed creating AHardwareBuffer release semaphore\n");
+    return false;
 }
 
 static bool ensure_frame_sync(struct aimagereader_vk_direct *p)
 {
     for (int n = 0; n < FRAME_COUNT; n++) {
         struct vk_frame *frame = &p->frames[n];
-        if (frame->release)
+        if (frame->release.sem)
             continue;
 
         if (p->acquire_sync_fd && !frame->acquire) {
@@ -377,16 +426,8 @@ static bool ensure_frame_sync(struct aimagereader_vk_direct *p)
             if (!frame->acquire)
                 p->acquire_sync_fd = false;
         }
-        frame->release =
-            create_binary_semaphore(p, p->release_sync_fd);
-        if (!frame->release && p->release_sync_fd) {
-            p->release_sync_fd = false;
-            frame->release = create_binary_semaphore(p, false);
-        }
-        if (!frame->release) {
-            mp_err(p->log, "Failed creating AHardwareBuffer frame sync\n");
+        if (!init_release_semaphore(p, frame))
             return false;
-        }
     }
     return true;
 }
@@ -399,6 +440,18 @@ static void mark_acquire_cache_ready(struct aimagereader_vk_direct *p)
             close(cached->release_fence);
         cached->release_fence = -1;
     }
+}
+
+static void finish_gpu(struct aimagereader_vk_direct *p, const char *reason)
+{
+    int64_t start = mp_time_ns();
+    pl_gpu_finish(p->gpu);
+    int64_t elapsed = mp_time_ns() - start;
+    p->gpu_finishes++;
+    p->gpu_finish_ns += elapsed;
+    mp_verbose(p->log, "Vulkan AImageReader GPU finish (%s): %.3f ms\n",
+               reason, MP_TIME_NS_TO_MS(elapsed));
+    mark_acquire_cache_ready(p);
 }
 
 static void cache_acquire_semaphore(struct aimagereader_vk_direct *p,
@@ -415,16 +468,17 @@ static void cache_acquire_semaphore(struct aimagereader_vk_direct *p,
     if (p->num_acquire_cache ==
         (int)MP_ARRAY_SIZE(p->acquire_cache)) {
         VkSemaphore ready = remove_ready_acquire(p);
-        destroy_acquire_semaphore(p, &ready);
-    }
-    if (p->num_acquire_cache ==
-        (int)MP_ARRAY_SIZE(p->acquire_cache)) {
-        // Keep the cache bounded if the GPU has more outstanding acquire
-        // waits than the AHardwareBuffer import cache can represent.
-        pl_gpu_finish(p->gpu);
-        mark_acquire_cache_ready(p);
-        p->acquire_cache_stalls++;
-        VkSemaphore ready = remove_ready_acquire(p);
+        if (!ready && release_fence_signaled(*release_fence)) {
+            destroy_acquire_semaphore(p, semaphore);
+            close(*release_fence);
+            *release_fence = -1;
+            return;
+        }
+        if (!ready) {
+            finish_gpu(p, "acquire cache full");
+            p->acquire_cache_stalls++;
+            ready = remove_ready_acquire(p);
+        }
         destroy_acquire_semaphore(p, &ready);
     }
 
@@ -516,7 +570,7 @@ static bool query_concrete_format(
     };
     p->GetFormatProperties2(p->vk->phys_device, props->format, &format_props);
     *features = format_props.formatProperties.optimalTilingFeatures;
-    return (*features & required_sampling_features) == required_sampling_features &&
+    return supports_direct_sampling(*features) &&
            supports_chroma_location(*features,
                                     props->suggestedXChromaOffset) &&
            supports_chroma_location(*features,
@@ -580,6 +634,32 @@ static bool query_buffer_properties(
     return true;
 }
 
+// Only bypass the driver's matrix when the buffer and decoded frame agree.
+// An opaque surface may already have been converted to RGB by the decoder.
+static bool matches_yuv_repr(
+    const struct pl_color_repr *repr,
+    const VkAndroidHardwareBufferFormatPropertiesANDROID *props)
+{
+    if (repr->levels == PL_COLOR_LEVELS_LIMITED) {
+        if (props->suggestedYcbcrRange != VK_SAMPLER_YCBCR_RANGE_ITU_NARROW)
+            return false;
+    } else if (repr->levels != PL_COLOR_LEVELS_FULL ||
+               props->suggestedYcbcrRange != VK_SAMPLER_YCBCR_RANGE_ITU_FULL) {
+        return false;
+    }
+
+    switch (props->suggestedYcbcrModel) {
+    case VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601:
+        return repr->sys == PL_COLOR_SYSTEM_BT_601;
+    case VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709:
+        return repr->sys == PL_COLOR_SYSTEM_BT_709;
+    case VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020:
+        return repr->sys == PL_COLOR_SYSTEM_BT_2020_NC;
+    default:
+        return false;
+    }
+}
+
 static int build_source_config(
     struct aimagereader_vk_direct *p, const AHardwareBuffer_Desc *desc,
     const VkAndroidHardwareBufferFormatPropertiesANDROID *format_props,
@@ -609,36 +689,51 @@ static int build_source_config(
         return -1;
     }
 
+    bool require_fel = p->mapper->owner->role != HWDEC_ROLE_DEFAULT;
+    if (require_fel) {
+        if (!aimagereader_vk_fel_format(p->mapper, &source->format_props,
+                                        desc, crop))
+            return -1;
+        // EL sampling needs the visible grid, independent of AHB padding.
+        if (crop->left || crop->top || (uint32_t)crop->right != desc->width ||
+            (uint32_t)crop->bottom != desc->height)
+            return AIMAGEREADER_VK_MAP_UNSUPPORTED;
+    }
     VkFormatFeatureFlags concrete_features = 0;
-    if (query_concrete_format(p, format_props, &concrete_features)) {
+    if (query_concrete_format(p, &source->format_props, &concrete_features)) {
         source->format_props.externalFormat = 0;
         source->format_props.formatFeatures = concrete_features;
     } else {
+        if (require_fel && source->format_props.format != VK_FORMAT_UNDEFINED)
+            return AIMAGEREADER_VK_MAP_UNSUPPORTED;
         source->format_props.format = VK_FORMAT_UNDEFINED;
     }
     VkFormatFeatureFlags selected_features =
         source->format_props.formatFeatures;
-    if ((selected_features & required_sampling_features) !=
-        required_sampling_features) {
+    if (!supports_direct_sampling(selected_features)) {
         mp_verbose(p->log, "Android hardware buffer cannot be sampled "
-                           "directly with independent sample filtering\n");
+                           "directly with both sample filters\n");
         return AIMAGEREADER_VK_MAP_UNSUPPORTED;
     }
 
+    source->sample_depth = require_fel ? 10 :
+        source_sample_depth(p, desc, &source->format_props, data_space);
     aimagereader_vk_apply_data_space(&source->format_props, data_space);
-    source->raw_dovi =
-        p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
-    if (source->raw_dovi) {
-        // Dolby Vision reshaping needs the original normalized Y/Cb/Cr code
-        // values. RGB identity still lets the sampler reconstruct chroma, but
-        // skips range expansion and the YCbCr-to-RGB matrix.
+    const struct pl_color_repr *repr = &p->mapper->src_params.repr;
+    int format_depth = aimagereader_vk_format_depth(format_props->format);
+    source->raw_yuv = require_fel || repr->sys == PL_COLOR_SYSTEM_DOLBYVISION ||
+        (source->sample_depth <= 10 &&
+         (!format_depth || format_depth == source->sample_depth) &&
+         !strcmp(p->mapper->owner->ra_ctx->vo->driver->name, "gpu-next") &&
+         matches_yuv_repr(repr, &source->format_props));
+    if (source->raw_yuv) {
+        // Reconstruct chroma but leave range expansion, matrix conversion
+        // and Dolby Vision reshaping to libplacebo.
         source->format_props.suggestedYcbcrModel =
             VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
         source->format_props.suggestedYcbcrRange =
             VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
     }
-    source->sample_depth =
-        source_sample_depth(p, desc, &source->format_props, data_space);
     source->chroma_filter =
         selected_features &
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT
@@ -663,7 +758,7 @@ static bool same_source_config(const struct source_config *a,
            a->crop.bottom == b->crop.bottom &&
            a->sample_depth == b->sample_depth &&
            a->chroma_filter == b->chroma_filter &&
-           a->raw_dovi == b->raw_dovi &&
+           a->raw_yuv == b->raw_yuv &&
            x->format == y->format &&
            x->externalFormat == y->externalFormat &&
            x->formatFeatures == y->formatFeatures &&
@@ -685,8 +780,7 @@ static bool same_output_config(const struct source_config *a,
            a->crop.top == b->crop.top &&
            a->crop.right == b->crop.right &&
            a->crop.bottom == b->crop.bottom &&
-           a->sample_depth == b->sample_depth &&
-           a->raw_dovi == b->raw_dovi;
+           a->sample_depth == b->sample_depth;
 }
 
 static void configure_dst_params(struct aimagereader_vk_direct *p,
@@ -711,10 +805,10 @@ static void configure_dst_params(struct aimagereader_vk_direct *p,
         .color_depth = source->sample_depth,
     };
     p->mapper->dst_params = params;
-    p->mapper->dst_params_preserve_repr = source->raw_dovi;
+    p->mapper->dst_params_preserve_repr = source->raw_yuv;
     p->mapper->dst_params_map_coordinates = true;
-    p->mapper->dst_num_components = source->raw_dovi ? 3 : 0;
-    if (source->raw_dovi) {
+    p->mapper->dst_num_components = source->raw_yuv ? 3 : 0;
+    if (source->raw_yuv) {
         // YCbCr conversion exposes raw components as Cr/Y/Cb in R/G/B with
         // RGB_IDENTITY. Describe those sampled channels as Y/Cb/Cr.
         const int mapping[4] = {
@@ -727,12 +821,17 @@ static void configure_dst_params(struct aimagereader_vk_direct *p,
     }
 }
 
+static bool input_ready(struct vk_input *input)
+{
+    return !input->release_pending || release_fence_signaled(input->release_fence);
+}
+
 static void destroy_input(struct aimagereader_vk_direct *p, struct vk_input *input)
 {
     mp_assert(!input->users);
     if (input->release_pending) {
-        if (!release_fence_signaled(input->release_fence))
-            pl_gpu_finish(p->gpu);
+        if (!input_ready(input))
+            finish_gpu(p, "pending input");
         close(input->release_fence);
     }
     destroy_acquire_semaphore(p, &input->acquire_pending);
@@ -750,7 +849,7 @@ static struct vk_input *find_input(struct aimagereader_vk_direct *p,
                                    AHardwareBuffer *buffer)
 {
     for (int n = 0; n < p->num_inputs; n++) {
-        if (p->inputs[n].buffer == buffer)
+        if (!p->inputs[n].removed && p->inputs[n].buffer == buffer)
             return &p->inputs[n];
     }
     return NULL;
@@ -760,7 +859,7 @@ static void purge_removed_inputs(struct aimagereader_vk_direct *p)
 {
     for (int n = 0; n < p->num_inputs; n++) {
         struct vk_input *input = &p->inputs[n];
-        if (input->removed && !input->users)
+        if (input->removed && !input->users && input_ready(input))
             destroy_input(p, input);
     }
 }
@@ -774,13 +873,17 @@ static struct vk_input *select_input_slot(struct aimagereader_vk_direct *p)
     if (p->num_inputs < INPUT_CACHE_SIZE)
         return &p->inputs[p->num_inputs];
 
-    struct vk_input *oldest = NULL;
+    struct vk_input *oldest = NULL, *pending = NULL;
     for (int n = 0; n < p->num_inputs; n++) {
         struct vk_input *input = &p->inputs[n];
-        if (!input->users &&
-            (!oldest || input->last_used < oldest->last_used))
-            oldest = input;
+        if (input->users)
+            continue;
+        struct vk_input **candidate = input_ready(input) ? &oldest : &pending;
+        if (!*candidate || input->last_used < (*candidate)->last_used)
+            *candidate = input;
     }
+    if (!oldest)
+        oldest = pending;
     if (!oldest) {
         mp_err(p->log, "All AHardwareBuffer import slots are in use\n");
         return NULL;
@@ -921,13 +1024,18 @@ static bool wait_acquire_fence(struct aimagereader_vk_direct *p, int fence_fd)
         .fd = fence_fd,
         .events = POLLIN,
     };
+    int64_t start = mp_time_ns();
     int result;
     do {
         result = poll(&fence, 1, 100);
     } while (result < 0 && (errno == EINTR || errno == EAGAIN));
-    close(fence_fd);
-    if (result > 0 && !(fence.revents & (POLLERR | POLLNVAL)))
+    mp_trace(p->log, "AImage acquire fence wait: %.3f ms\n",
+             MP_TIME_NS_TO_MS(mp_time_ns() - start));
+    if (result > 0 && (fence.revents & POLLIN) &&
+        !(fence.revents & (POLLERR | POLLNVAL))) {
+        close(fence_fd);
         return true;
+    }
     mp_err(p->log, "Waiting for AImage acquire fence failed: "
                    "%d (revents 0x%x)\n",
            result, (unsigned)fence.revents);
@@ -959,11 +1067,11 @@ static int import_acquire_fence(struct aimagereader_vk_direct *p,
     return wait_acquire_fence(p, fence_fd) ? 0 : -1;
 }
 
-static int export_release_fence(struct aimagereader_vk_direct *p,
-                                VkSemaphore semaphore)
+static bool export_release_fence(struct aimagereader_vk_direct *p,
+                                 VkSemaphore semaphore, int *fence)
 {
-    if (!p->release_sync_fd || !semaphore)
-        return -1;
+    if (!p->release_sync_fd)
+        return false;
 
     int release_fence = -1;
     VkSemaphoreGetFdInfoKHR fd_info = {
@@ -973,26 +1081,32 @@ static int export_release_fence(struct aimagereader_vk_direct *p,
     };
     VkResult result =
         p->GetSemaphoreFd(p->device, &fd_info, &release_fence);
-    if (result == VK_SUCCESS)
-        return release_fence;
+    if (result == VK_SUCCESS) {
+        // A successful SYNC_FD export may return -1 for a completed signal.
+        *fence = release_fence;
+        return true;
+    }
 
     mp_verbose(p->log, "Exporting AImage release fence failed: %d; "
                        "using a GPU wait\n", result);
     p->release_sync_fd = false;
-    return -1;
+    return false;
 }
 
-static bool reset_release_semaphore(struct aimagereader_vk_direct *p,
-                                    struct vk_frame *frame)
+static bool wait_release(struct aimagereader_vk_direct *p, pl_vulkan_sem release)
 {
-    if (frame->release)
-        p->DestroySemaphore(p->device, frame->release, NULL);
-    frame->release =
-        create_binary_semaphore(p, p->release_sync_fd);
-    if (frame->release)
-        return true;
-    mp_err(p->log, "Failed resetting AHardwareBuffer release semaphore\n");
-    return false;
+    VkSemaphoreWaitInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &release.sem,
+        .pValues = &release.value,
+    };
+    int64_t start = mp_time_ns();
+    VkResult result = p->WaitSemaphores(p->device, &info, UINT64_MAX);
+    p->timeline_waits++;
+    mp_trace(p->log, "AImage release timeline wait: %.3f ms\n",
+             MP_TIME_NS_TO_MS(mp_time_ns() - start));
+    return vk_success(p, result, "Waiting for AImage release");
 }
 
 static bool finish_frame(struct aimagereader_vk_direct *p, struct vk_frame *frame)
@@ -1001,25 +1115,34 @@ static bool finish_frame(struct aimagereader_vk_direct *p, struct vk_frame *fram
         return true;
 
     mp_assert(frame->input);
-    mp_assert(frame->release);
+    mp_assert(!frame->surface.retained && frame->release.sem);
     bool held = pl_vulkan_hold_ex(
         p->gpu, pl_vulkan_hold_params(
             .tex = frame->input->pltex,
             .layout = VK_IMAGE_LAYOUT_GENERAL,
             .qf = VK_QUEUE_FAMILY_FOREIGN_EXT,
-            .semaphore = (pl_vulkan_sem){.sem = frame->release},
+            .semaphore = frame->release,
         ));
-    int release_fence = held
-        ? export_release_fence(p, frame->release)
-        : -1;
-    int retained_release_fence = release_fence >= 0
-        ? dup(release_fence)
-        : -1;
-    bool semaphore_ready = true;
-    if (!held || release_fence < 0 || retained_release_fence < 0) {
-        pl_gpu_finish(p->gpu);
-        if (held)
-            semaphore_ready = reset_release_semaphore(p, frame);
+    bool ok = held;
+    int release_fence = -1, retained_release_fence = -1;
+    if (!held) {
+        mp_err(p->log, "Failed returning AHardwareBuffer ownership\n");
+        finish_gpu(p, "ownership transfer failed");
+        frame->input->removed = true;
+    } else if (frame->release.value) {
+        ok = wait_release(p, frame->release);
+        frame->release.value++;
+        if (!ok)
+            finish_gpu(p, "release wait failed");
+    } else if (!export_release_fence(p, frame->release.sem, &release_fence)) {
+        // A failed export did not consume the binary semaphore's signal.
+        finish_gpu(p, "release export unavailable");
+        p->DestroySemaphore(p->device, frame->release.sem, NULL);
+        ok = init_release_semaphore(p, frame);
+    } else if (release_fence >= 0) {
+        retained_release_fence = mp_dup_cloexec(release_fence);
+        if (retained_release_fence < 0)
+            finish_gpu(p, "release fd duplication failed");
     }
 
     if (release_fence >= 0)
@@ -1044,17 +1167,28 @@ static bool finish_frame(struct aimagereader_vk_direct *p, struct vk_frame *fram
     frame->acquire_in_use = false;
     if (input->users > 0)
         input->users--;
-    if (!input->users && input->removed)
+    if (!input->users && input->removed && input_ready(input))
         destroy_input(p, input);
 
-    if (!held)
-        mp_err(p->log, "Failed returning AHardwareBuffer ownership\n");
-    return held && semaphore_ready;
+    return ok;
 }
 
-static void expose_input(struct aimagereader_vk_direct *p, struct vk_input *input)
+static void release_surface(struct ra_hwdec_surface *surface)
 {
-    p->mapper->tex[0] = input->ratex;
+    struct vk_frame *frame = (struct vk_frame *)surface;
+    struct aimagereader_vk_direct *p = frame->owner;
+    mp_assert(surface->retained);
+    surface->retained = false;
+    if (!p->mapper)
+        aimagereader_vk_direct_destroy(&p);
+}
+
+static void expose_input(struct aimagereader_vk_direct *p, struct vk_frame *frame)
+{
+    frame->owner = p;
+    frame->surface.release = release_surface;
+    p->mapper->surface = &frame->surface;
+    p->mapper->tex[0] = frame->input->ratex;
     for (int n = 1; n < (int)MP_ARRAY_SIZE(p->mapper->tex); n++)
         p->mapper->tex[n] = NULL;
 }
@@ -1069,14 +1203,6 @@ static int map_direct_image(struct aimagereader_vk_direct *p,
     if (!frame_ref)
         return -1;
 
-    if (input->release_pending) {
-        // The release fence proves that libplacebo's prior acquire wait has
-        // completed. Cache unsignaled pairs with their fence instead of
-        // reimporting a semaphore which may still be in use.
-        cache_acquire_semaphore(
-            p, &input->acquire_pending, &input->release_fence);
-        input->release_pending = false;
-    }
     if (*acquire_fence >= 0 && p->acquire_sync_fd && !slot->acquire) {
         slot->acquire = take_acquire_semaphore(p);
         if (!slot->acquire) {
@@ -1088,10 +1214,19 @@ static int map_direct_image(struct aimagereader_vk_direct *p,
 
     int acquire_imported =
         import_acquire_fence(p, slot->acquire, *acquire_fence);
-    *acquire_fence = -1;
     if (acquire_imported < 0) {
+        // The caller returns the untouched fence with the unconsumed image.
         mp_image_unrefp(&frame_ref);
         return -1;
+    }
+    *acquire_fence = -1;
+
+    // Keep the previous release fence on the input until the new acquire
+    // succeeds. Its semaphore cannot be reused until that fence signals.
+    if (input->release_pending) {
+        cache_acquire_semaphore(
+            p, &input->acquire_pending, &input->release_fence);
+        input->release_pending = false;
     }
 
     pl_vulkan_release_ex(
@@ -1110,27 +1245,38 @@ static int map_direct_image(struct aimagereader_vk_direct *p,
     slot->acquire_in_use = acquire_imported > 0;
     input->users++;
     input->last_used = ++p->input_serial;
-    expose_input(p, input);
+    expose_input(p, slot);
     return 0;
 }
 
-static void destroy_imports(struct aimagereader_vk_direct *p)
+static bool retire_imports(struct aimagereader_vk_direct *p)
 {
-    for (int n = 0; n < FRAME_COUNT; n++)
-        finish_frame(p, &p->frames[n]);
+    bool ok = true;
+    bool retained = false;
+    for (int n = 0; n < FRAME_COUNT; n++) {
+        if (p->frames[n].surface.retained)
+            retained = true;
+        else if (!finish_frame(p, &p->frames[n]))
+            ok = false;
+    }
+
+    if (retained) {
+        // A later surface release will revisit the remaining imports.
+        for (int n = 0; n < p->num_inputs; n++)
+            p->inputs[n].removed = true;
+        purge_removed_inputs(p);
+        return ok;
+    }
 
     bool has_imports = false;
     for (int n = 0; n < p->num_inputs; n++)
         has_imports |= !!p->inputs[n].buffer;
-    if (has_imports || p->num_acquire_cache) {
-        pl_gpu_finish(p->gpu);
-        mark_acquire_cache_ready(p);
-    }
+    if (has_imports || p->num_acquire_cache)
+        finish_gpu(p, "reset or destroy");
     for (int n = 0; n < p->num_inputs; n++)
         destroy_input(p, &p->inputs[n]);
     p->num_inputs = 0;
-    for (int n = 0; n < (int)MP_ARRAY_SIZE(p->mapper->tex); n++)
-        p->mapper->tex[n] = NULL;
+    return ok;
 }
 
 static bool ensure_source_config(struct aimagereader_vk_direct *p,
@@ -1147,14 +1293,14 @@ static bool ensure_source_config(struct aimagereader_vk_direct *p,
 
     if (p->source_valid) {
         mp_verbose(p->log, "Reconfiguring Vulkan YCbCr sampler\n");
-        destroy_imports(p);
+        memset(p->mapper->tex, 0, sizeof(p->mapper->tex));
+        if (!retire_imports(p))
+            return false;
     }
     p->source = *source;
     p->source.format_props.pNext = NULL;
-    bool first_config = !p->source_valid;
     p->source_valid = true;
-    if (first_config)
-        configure_dst_params(p, source);
+    configure_dst_params(p, source);
     mp_info(p->log, "Using Vulkan YCbCr AHardwareBuffer sampling "
                     "(%ux%u, crop %d,%d-%d,%d, format %d, external "
                     "0x%" PRIx64 ", %d-bit%s)\n",
@@ -1163,7 +1309,9 @@ static bool ensure_source_config(struct aimagereader_vk_direct *p,
             source->crop.right, source->crop.bottom,
             source->format_props.format,
             source->format_props.externalFormat, source->sample_depth,
-            source->raw_dovi ? ", raw Dolby Vision" : "");
+            !source->raw_yuv ? "" :
+            p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION
+                ? ", raw Dolby Vision" : ", raw YUV");
     return true;
 }
 
@@ -1268,13 +1416,18 @@ void aimagereader_vk_direct_destroy(struct aimagereader_vk_direct **state)
     if (!p)
         return;
 
+    // Queued surfaces may outlive the mapper across a format change.
+    *state = NULL;
+    p->mapper = NULL;
     if (p->gpu)
-        destroy_imports(p);
+        retire_imports(p);
+    if (p->num_inputs)
+        return;
     for (int n = 0; n < FRAME_COUNT; n++) {
         struct vk_frame *frame = &p->frames[n];
         destroy_acquire_semaphore(p, &frame->acquire);
-        if (frame->release)
-            p->DestroySemaphore(p->device, frame->release, NULL);
+        if (frame->release.sem)
+            p->DestroySemaphore(p->device, frame->release.sem, NULL);
     }
     while (p->num_acquire_cache) {
         struct cached_acquire *cached =
@@ -1283,6 +1436,11 @@ void aimagereader_vk_direct_destroy(struct aimagereader_vk_direct **state)
             close(cached->release_fence);
         destroy_acquire_semaphore(p, &cached->semaphore);
     }
+    mp_verbose(p->log, "Vulkan AImageReader: mapper peak %d, "
+                       "early releases %" PRIu64 ", timeline waits %" PRIu64
+                       ", GPU finishes %" PRIu64 " (%.3f ms)\n",
+               p->peak_images, p->early_releases, p->timeline_waits,
+               p->gpu_finishes, MP_TIME_NS_TO_MS(p->gpu_finish_ns));
     mp_verbose(p->log, "Vulkan AImageReader acquire semaphores: "
                        "created %" PRIu64 ", reused %" PRIu64
                        ", cached %" PRIu64 ", cache stalls %" PRIu64
@@ -1291,7 +1449,6 @@ void aimagereader_vk_direct_destroy(struct aimagereader_vk_direct **state)
                p->acquire_sem_cached, p->acquire_cache_stalls,
                p->acquire_sem_destroyed);
     talloc_free(p);
-    *state = NULL;
 }
 
 void aimagereader_vk_direct_buffer_removed(struct aimagereader_vk_direct *p,
@@ -1302,18 +1459,58 @@ void aimagereader_vk_direct_buffer_removed(struct aimagereader_vk_direct *p,
         input->removed = true;
 }
 
-bool aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *p,
-                                  struct mp_image *frame)
+int aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *p,
+                                struct mp_image *frame)
 {
     for (int n = 0; n < FRAME_COUNT; n++) {
         struct vk_frame *slot = &p->frames[n];
         if (slot->source_frame &&
             slot->source_frame->planes[3] == frame->planes[3]) {
-            expose_input(p, slot->input);
-            return true;
+            expose_input(p, slot);
+            return 1;
         }
     }
-    return false;
+
+    // Only return images early if the reader can wait on a release fence.
+    // Otherwise keep the CPU wait at slot replacement, after decoding.
+    for (int n = 0; p->release_sync_fd && n < FRAME_COUNT; n++) {
+        struct vk_frame *slot = &p->frames[n];
+        struct mp_image *src = slot->source_frame;
+        if (!src || slot->surface.retained || !src->bufs[0])
+            continue;
+        // A redraw can still need a non-retained slot. FFmpeg holds the
+        // single-use MediaCodec output through buf[0]'s opaque pointer.
+        if (av_buffer_get_opaque(src->bufs[0]) != src->planes[3] ||
+            av_buffer_get_ref_count(src->bufs[0]) != 1)
+            continue;
+        if (!finish_frame(p, slot))
+            return -1;
+        p->early_releases++;
+    }
+    return 0;
+}
+
+static struct vk_frame *next_frame(struct aimagereader_vk_direct *p)
+{
+    int index = -1;
+    for (int n = 1; n <= FRAME_COUNT; n++) {
+        int i = (p->frame_index + n) % FRAME_COUNT;
+        struct vk_frame *frame = &p->frames[i];
+        if (frame->surface.retained)
+            continue;
+        if (!frame->source_image) {
+            index = i;
+            break;
+        }
+        if (index < 0)
+            index = i;
+    }
+    if (index < 0) {
+        mp_err(p->log, "All Vulkan AImageReader frames are retained\n");
+        return NULL;
+    }
+    p->frame_index = index;
+    return &p->frames[index];
 }
 
 static int map_image(struct aimagereader_vk_direct *p, AImage *image,
@@ -1321,6 +1518,11 @@ static int map_image(struct aimagereader_vk_direct *p, AImage *image,
                      int32_t data_space, struct mp_image *frame,
                      int *acquire_fence)
 {
+    int images = 1; // Include the newly acquired image before replacing a slot.
+    for (int n = 0; n < FRAME_COUNT; n++)
+        images += !!p->frames[n].source_image;
+    p->peak_images = MPMAX(p->peak_images, images);
+
     purge_removed_inputs(p);
 
     struct vk_input *input = find_input(p, buffer);
@@ -1352,9 +1554,8 @@ static int map_image(struct aimagereader_vk_direct *p, AImage *image,
     if (!input)
         return AIMAGEREADER_VK_MAP_UNSUPPORTED;
 
-    p->frame_index = (p->frame_index + 1) % FRAME_COUNT;
-    struct vk_frame *slot = &p->frames[p->frame_index];
-    if (!finish_frame(p, slot) || !slot->release)
+    struct vk_frame *slot = next_frame(p);
+    if (!slot || !finish_frame(p, slot))
         return -1;
     return map_direct_image(p, slot, input, image, frame, acquire_fence);
 }
@@ -1398,12 +1599,12 @@ void aimagereader_vk_direct_buffer_removed(struct aimagereader_vk_direct *state,
     (void)buffer;
 }
 
-bool aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *state,
-                                  struct mp_image *frame)
+int aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *state,
+                                struct mp_image *frame)
 {
     (void)state;
     (void)frame;
-    return false;
+    return 0;
 }
 
 int aimagereader_vk_direct_map(struct aimagereader_vk_direct *state, AImage *image,

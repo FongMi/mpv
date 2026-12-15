@@ -1144,7 +1144,7 @@ local function append_hdr(s, hdr, video_out)
 end
 
 
-local function append_img_params(s, r, ro)
+local function append_img_params(s, r, ro, format_prefix)
     if not r then
         return
     end
@@ -1161,7 +1161,7 @@ local function append_img_params(s, r, ro)
     r = ro or r
 
     local pixel_format = r["hw-pixelformat"] or r["pixelformat"]
-    append(s, pixel_format, {prefix="Format:"})
+    append(s, pixel_format, {prefix=format_prefix or "Format:"})
     append(s, r["colorlevels"], {prefix="Levels:", nl="", indent=indent})
     if r["chroma-location"] and r["chroma-location"] ~= "unknown" then
         append(s, r["chroma-location"], {prefix="Chroma Loc:", nl="", indent=indent})
@@ -1263,8 +1263,57 @@ local function add_video_out(s)
         return
     end
 
-    append_img_params(s, r)
+    append_img_params(s, r, nil, "Render Target:")
     append_hdr(s, r, true)
+end
+
+
+local function append_dolby_vision(s, track)
+    if not track then
+        return
+    end
+    local profile = track["dolby-vision-profile"]
+    local source = track["source-dolby-vision-profile"] or profile
+    if not source then
+        return
+    end
+
+    local route = format("P%d", source)
+    local fel = profile == 7 and mp.get_property_native("dolby-vision-fel-info")
+    if source == 7 and profile == 8 then
+        route = "P7 → P8.1"
+    elseif source == 7 and not profile then
+        route = "P7 → HDR10 (BL)"
+    elseif fel then
+        route = "P7 FEL · Dual MediaCodec + Vulkan"
+    elseif track.decoder and mp.get_property_native("vo-configured") and
+           mp.get_property("current-vo") == "mediacodec_embed" then
+        route = route .. " Native (MediaCodec)"
+    end
+    append(s, route, {prefix="Dolby Vision:"})
+    if fel then
+        append(s, fel["bl-decoder"], {prefix="BL Decoder:"})
+        append(s, fel["el-decoder"], {prefix="EL Decoder:"})
+        append(s, fel["rendered-frames"], {prefix="FEL Frames:"})
+    end
+end
+
+
+local function append_decoder_output(s)
+    local params = mp.get_property_native("video-dec-params")
+    if not params then
+        return
+    end
+    local fields = {}
+    for _, value in ipairs({params["hw-pixelformat"] or params["pixelformat"] or "",
+                            params.primaries or "", params.gamma or "", params.colorlevels or ""}) do
+        if value ~= "" and value ~= "unknown" then
+            fields[#fields + 1] = value
+        end
+    end
+    if #fields > 0 then
+        append(s, table.concat(fields, " / "), {prefix="Decoder Output:"})
+    end
 end
 
 
@@ -1293,6 +1342,8 @@ local function add_video(s)
                         indent=o.prefix_sep .. o.prefix_sep,
                         no_prefix_markup=false, suffix=""}, {no=true, [""]=true}, true)
     end
+    append_dolby_vision(s, track)
+    append_decoder_output(s)
     local has_prefix = false
     if o.show_frame_info then
         if append_property(s, "estimated-frame-number", {prefix="Frame:"}) then

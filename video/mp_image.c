@@ -237,6 +237,7 @@ static void mp_image_destructor(void *ptr)
     for (int p = 0; p < MP_MAX_PLANES; p++)
         av_buffer_unref(&mpi->bufs[p]);
     av_buffer_unref(&mpi->hwctx);
+    av_buffer_unref(&mpi->hw_device_ref);
     av_buffer_unref(&mpi->icc_profile);
     av_buffer_unref(&mpi->a53_cc);
     av_buffer_unref(&mpi->dovi);
@@ -372,6 +373,7 @@ struct mp_image *mp_image_new_ref(struct mp_image *img)
         ref_buffer(&new->bufs[p]);
 
     ref_buffer(&new->hwctx);
+    ref_buffer(&new->hw_device_ref);
     ref_buffer(&new->icc_profile);
     ref_buffer(&new->a53_cc);
     ref_buffer(&new->dovi);
@@ -412,6 +414,7 @@ struct mp_image *mp_image_new_dummy_ref(struct mp_image *img)
     for (int p = 0; p < MP_MAX_PLANES; p++)
         new->bufs[p] = NULL;
     new->hwctx = NULL;
+    new->hw_device_ref = NULL;
     new->icc_profile = NULL;
     new->a53_cc = NULL;
     new->dovi = NULL;

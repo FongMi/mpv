@@ -52,13 +52,13 @@ static void rejected_uint32(pl_gpu gpu, pl_dispatch dispatch)
         .sampleable = true, .initial_data = &pixel));
     assert(source);
     pl_tex output = source;
-    assert(!copy_hwdec_plane(gpu, dispatch, source, 1, &output));
+    assert(!copy_hwdec_plane(gpu, dispatch, source, 1, false, &output));
     assert(output == source);
-    assert(!copy_hwdec_plane(gpu, dispatch, source, 0, &output));
+    assert(!copy_hwdec_plane(gpu, dispatch, source, 0, false, &output));
     assert(output == source);
-    assert(!copy_hwdec_plane(gpu, dispatch, source, 5, &output));
+    assert(!copy_hwdec_plane(gpu, dispatch, source, 5, false, &output));
     assert(output == source);
-    assert(!copy_hwdec_plane(gpu, dispatch, NULL, 1, &output));
+    assert(!copy_hwdec_plane(gpu, dispatch, NULL, 1, false, &output));
     assert(output == source);
     pl_tex_destroy(gpu, &source);
     format = pl_find_fmt(gpu, PL_FMT_SINT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -69,7 +69,7 @@ static void rejected_uint32(pl_gpu gpu, pl_dispatch dispatch)
         .sampleable = true, .initial_data = &signed_pixel));
     assert(source);
     output = source;
-    assert(!copy_hwdec_plane(gpu, dispatch, source, 1, &output));
+    assert(!copy_hwdec_plane(gpu, dispatch, source, 1, false, &output));
     assert(output == source);
     pl_tex_destroy(gpu, &source);
     puts("UINT32/SINT/invalid source reject without changing output");
@@ -91,7 +91,7 @@ static double sample_value(int index, enum pl_fmt_type type, int bits)
 }
 
 static bool copy_case(pl_gpu gpu, pl_dispatch dispatch, enum pl_fmt_type type,
-                      int bits, int components, int width, int height)
+                      int bits, int components, int width, int height, bool raw_unorm)
 {
     pl_fmt format = pl_find_fmt(gpu, type, components, bits, bits,
                                 PL_FMT_CAP_SAMPLEABLE);
@@ -129,12 +129,13 @@ static bool copy_case(pl_gpu gpu, pl_dispatch dispatch, enum pl_fmt_type type,
         .sampleable = true, .host_writable = true, .initial_data = pixels));
     assert(source);
     pl_tex snapshot = NULL;
-    assert(copy_hwdec_plane(gpu, dispatch, source, components, &snapshot));
+    assert(copy_hwdec_plane(gpu, dispatch, source, components, raw_unorm, &snapshot));
     assert(snapshot && snapshot != source);
     assert(snapshot->params.w == width && snapshot->params.h == height);
-    assert(snapshot->params.format->type == PL_FMT_FLOAT);
+    bool narrow = raw_unorm && find_unorm_snapshot_format(gpu, components);
+    assert(snapshot->params.format->type == (narrow ? PL_FMT_UNORM : PL_FMT_FLOAT));
     for (int c = 0; c < components; c++)
-        assert(snapshot->params.format->component_depth[c] == 32);
+        assert(snapshot->params.format->component_depth[c] == (narrow ? 16 : 32));
 
     // The snapshot must survive mutation and destruction of the source storage.
     memset(pixels, 0, count * bits / 8);
@@ -162,8 +163,9 @@ static bool copy_case(pl_gpu gpu, pl_dispatch dispatch, enum pl_fmt_type type,
             }
         }
     }
-    printf("copy type=%d bits=%d components=%d stored=%d size=%dx%d max=%.9g\n",
-           type, bits, components, source_components, width, height, maximum);
+    printf("copy type=%d bits=%d components=%d stored=%d size=%dx%d format=%s max=%.9g\n",
+           type, bits, components, source_components, width, height,
+           snapshot->params.format->name, maximum);
     fflush(stdout);
     pl_tex_destroy(gpu, &snapshot);
     free(pixels);
@@ -196,7 +198,12 @@ int main(void)
             for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
                 cases += copy_case(vulkan->gpu, dispatch, formats[f].type,
                                    formats[f].bits, components,
-                                   sizes[s][0], sizes[s][1]);
+                                   sizes[s][0], sizes[s][1], false);
+                if (formats[f].type == PL_FMT_UNORM && components == 3) {
+                    cases += copy_case(vulkan->gpu, dispatch, formats[f].type,
+                                       formats[f].bits, components,
+                                       sizes[s][0], sizes[s][1], true);
+                }
             }
         }
         assert(cases >= 4); // Every required format family must execute on GPU.

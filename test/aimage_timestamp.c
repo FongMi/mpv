@@ -17,6 +17,8 @@
 #define MP_ERR(...) ((void)0)
 #define MP_VERBOSE(...) ((void)0)
 
+enum { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_BL, HWDEC_ROLE_DOVI_EL };
+
 typedef int media_status_t;
 typedef struct {
     int64_t timestamp;
@@ -31,6 +33,7 @@ struct priv {
 struct priv_owner {
     int reader, image_lock, image_cond;
     bool image_available;
+    int (*AImageReader_acquireNextImageAsync)(int, AImage **, int *);
     int (*AImageReader_acquireLatestImageAsync)(int, AImage **, int *);
     int (*AImageReader_acquireLatestImage)(int, AImage **);
     int (*AImage_getTimestamp)(AImage *, int64_t *);
@@ -38,6 +41,7 @@ struct priv_owner {
     void (*AImage_delete)(AImage *);
 };
 struct owner {
+    int role;
     struct priv_owner *priv;
 };
 struct ra_hwdec_mapper {
@@ -46,10 +50,9 @@ struct ra_hwdec_mapper {
 };
 static AImage images[2];
 static int count, cursor, deletes, last_fence;
-static int64_t clock_ns;
+static int64_t clock_ns, acquire_delay;
 static int64_t mp_time_ns(void)
 {
-    clock_ns += MP_TIME_MS_TO_NS(200);
     return clock_ns;
 }
 
@@ -74,11 +77,21 @@ static void mp_cond_timedwait(int *c, int *m, int64_t t)
 static int acquire_async(int reader, AImage **image, int *fence)
 {
     (void)reader;
-    if (cursor == count)
+    clock_ns += acquire_delay;
+    if (cursor == count) {
+        clock_ns += MP_TIME_MS_TO_NS(100);
         return AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+    }
     *image = &images[cursor++];
     *fence = (*image)->fence;
     return AMEDIA_OK;
+}
+
+static int next_calls;
+static int acquire_next(int reader, AImage **image, int *fence)
+{
+    next_calls++;
+    return acquire_async(reader, image, fence);
 }
 
 static int acquire(int reader, AImage **image)
@@ -127,16 +140,26 @@ int main(void)
         {INT64_MIN, INT64_MIN},
         {INT64_MIN, INT64_MIN + 1},
     };
-    for (int backend = MAPPER_BACKEND_GL; backend <= MAPPER_BACKEND_VULKAN; backend++) {
+    const struct {
+        int backend, role;
+    } paths[] = {
+        {MAPPER_BACKEND_GL, HWDEC_ROLE_DEFAULT},
+        {MAPPER_BACKEND_VULKAN, HWDEC_ROLE_DEFAULT},
+        {MAPPER_BACKEND_VULKAN, HWDEC_ROLE_DOVI_BL},
+        {MAPPER_BACKEND_VULKAN, HWDEC_ROLE_DOVI_EL},
+    };
+    for (unsigned n = 0; n < sizeof(paths) / sizeof(paths[0]); n++) {
+        int backend = paths[n].backend;
         struct priv p = {.backend = backend};
         struct priv_owner o = {
+            .AImageReader_acquireNextImageAsync = acquire_next,
             .AImageReader_acquireLatestImageAsync = acquire_async,
             .AImageReader_acquireLatestImage = acquire,
             .AImage_getTimestamp = timestamp,
             .AImage_deleteAsync = delete_async,
             .AImage_delete = delete_sync,
         };
-        struct owner owner = {.priv = &o};
+        struct owner owner = {.role = paths[n].role, .priv = &o};
         struct ra_hwdec_mapper mapper = {.priv = &p, .owner = &owner};
         for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]) + 2; i++) {
             bool getter_error = i == sizeof(cases) / sizeof(cases[0]);
@@ -147,14 +170,15 @@ int main(void)
             images[0] = (AImage){actual, getter_error ? -2 : 0, fence};
             images[1] = (AImage){expected, 0, fence};
             count = empty ? 0 : actual < expected ? 2 : 1;
-            cursor = deletes = 0;
+            cursor = deletes = next_calls = 0;
             last_fence = -99;
-            clock_ns = 0;
+            clock_ns = acquire_delay = 0;
             memset(&p.stats, 0, sizeof(p.stats));
             AImage *result = NULL;
             int result_fence = -1;
-            int status =
-                acquire_latest_image(&mapper, &result, &result_fence, expected);
+            int status = acquire_image(&mapper, &result, &result_fence, expected);
+            bool fel = owner.role != HWDEC_ROLE_DEFAULT;
+            assert(next_calls == (fel ? cursor + empty : 0));
             if (empty) {
                 assert(status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE);
                 assert(!result && result_fence == -1 && !deletes);
@@ -172,6 +196,20 @@ int main(void)
                     assert(last_fence == fence);
             }
         }
+
+        // A stale image arriving at the deadline must not extend the wait.
+        images[0] = (AImage){.timestamp = 1, .fence = 7};
+        images[1] = (AImage){.timestamp = 2, .fence = 8};
+        count = 2;
+        cursor = deletes = 0;
+        acquire_delay = MP_TIME_MS_TO_NS(100);
+        memset(&p.stats, 0, sizeof(p.stats));
+        AImage *result = NULL;
+        int fence = -1;
+        assert(acquire_image(&mapper, &result, &fence, 2) ==
+               AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE);
+        assert(!result && fence == -1 && cursor == 1 && deletes == 1);
+        assert(p.stats.stale_images == 1 && p.stats.acquire_timeouts == 1);
     }
     puts("AImage timestamps: exact int64 identity, stale discard, future failure and "
          "fences passed");

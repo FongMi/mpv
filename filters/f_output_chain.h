@@ -22,6 +22,7 @@ struct mp_output_chain {
     // The filter chain output could not be converted to any format the output
     // supports.
     bool failed_output_conversion;
+    bool failed_dovi_fel;
 
     // Set if any formats in the chain changed. The user can reset the flag.
     // For implementing change notifications out input/output_params.
@@ -100,6 +101,8 @@ bool mp_output_chain_deinterlace_active(struct mp_output_chain *p);
 // Pass el_sh=NULL to remove. No-op if the stream and decoder mode are already
 // installed.
 struct sh_stream;
+void mp_output_chain_require_dovi_fel(struct mp_output_chain *p);
+const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c);
 void mp_output_chain_set_el_stream(struct mp_output_chain *p,
                                    struct sh_stream *el_sh,
                                    bool force_swdec);

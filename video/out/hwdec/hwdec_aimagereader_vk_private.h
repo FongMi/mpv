@@ -6,6 +6,10 @@
 #include "hwdec_aimagereader_vk.h"
 
 int aimagereader_vk_format_depth(VkFormat format);
+bool aimagereader_vk_fel_format(
+    struct ra_hwdec_mapper *mapper,
+    VkAndroidHardwareBufferFormatPropertiesANDROID *props,
+    const AHardwareBuffer_Desc *desc, const AImageCropRect *crop);
 void aimagereader_vk_apply_data_space(
     VkAndroidHardwareBufferFormatPropertiesANDROID *props, int32_t data_space);
 
@@ -23,8 +27,8 @@ struct aimagereader_vk_direct *aimagereader_vk_direct_create(
 void aimagereader_vk_direct_destroy(struct aimagereader_vk_direct **state);
 void aimagereader_vk_direct_buffer_removed(
     struct aimagereader_vk_direct *state, AHardwareBuffer *buffer);
-bool aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *state,
-                                 struct mp_image *frame);
+int aimagereader_vk_direct_reuse(struct aimagereader_vk_direct *state,
+                                struct mp_image *frame);
 int aimagereader_vk_direct_map(
     struct aimagereader_vk_direct *state, AImage *image,
     AHardwareBuffer *buffer, const AImageCropRect *crop, int32_t data_space,

@@ -15,7 +15,14 @@ struct mp_conversion_filter {
     char **args;
 };
 
+enum mp_hwdec_role {
+    HWDEC_ROLE_DEFAULT = 0,
+    HWDEC_ROLE_DOVI_BL,
+    HWDEC_ROLE_DOVI_EL,
+};
+
 struct mp_hwdec_ctx {
+    enum mp_hwdec_role role;
     const char *driver_name; // NULL if unknown/not loaded
 
     // The mapped hardware frames preserve raw Dolby Vision samples for the
@@ -59,10 +66,15 @@ struct mp_hwdec_ctx *hwdec_devices_get_by_imgfmt_and_type(struct mp_hwdec_device
                                                           int hw_imgfmt,
                                                           enum AVHWDeviceType device_type);
 
+struct mp_hwdec_ctx *hwdec_devices_get_by_role(struct mp_hwdec_devices *devs,
+                                               int hw_imgfmt,
+                                               enum AVHWDeviceType device_type,
+                                               enum mp_hwdec_role role);
+
 // For code which still strictly assumes there is 1 (or none) device.
 struct mp_hwdec_ctx *hwdec_devices_get_first(struct mp_hwdec_devices *devs);
 
-// Return the n-th device. NULL if none.
+// Return the n-th default device. Dedicated endpoints require a role lookup.
 struct mp_hwdec_ctx *hwdec_devices_get_n(struct mp_hwdec_devices *devs, int n);
 
 // Add this to the list of internal devices. Adding the same pointer twice must
@@ -75,6 +87,7 @@ void hwdec_devices_remove(struct mp_hwdec_devices *devs, struct mp_hwdec_ctx *ct
 
 struct hwdec_imgfmt_request {
     int imgfmt;
+    enum mp_hwdec_role role;
     bool probing;
 };
 

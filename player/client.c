@@ -2062,6 +2062,7 @@ int mpv_event_to_node(mpv_node *dst, mpv_event *event)
         case MPV_END_FILE_REASON_QUIT: reason = "quit"; break;
         case MPV_END_FILE_REASON_ERROR: reason = "error"; break;
         case MPV_END_FILE_REASON_REDIRECT: reason = "redirect"; break;
+        case MPV_END_FILE_REASON_RELOAD:   reason = "reload"; break;
         default:
             reason = "unknown";
         }

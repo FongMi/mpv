@@ -32,8 +32,8 @@ void aimagereader_vk_buffer_removed(struct aimagereader_vk *state,
 
 // Reuse a mapped texture when libplacebo acquires the same source frame again,
 // for example while redrawing OSD on top of a queued video frame.
-bool aimagereader_vk_reuse(struct aimagereader_vk *state,
-                           struct mp_image *frame);
+// Returns 1 for reuse, 0 to render a new output, or -1 on release failure.
+int aimagereader_vk_reuse(struct aimagereader_vk *state, struct mp_image *frame);
 
 // Takes ownership of image on success. Sets acquire_fence to -1 when consumed.
 int aimagereader_vk_map(struct aimagereader_vk *state, AImage *image,

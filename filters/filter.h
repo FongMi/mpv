@@ -4,6 +4,7 @@
 #include <libavutil/hwcontext.h>
 
 #include "frame.h"
+#include "video/hwdec.h"
 
 struct mpv_global;
 struct mp_filter;
@@ -408,6 +409,7 @@ struct mp_stream_info {
     bool vflip;
     bool rotate90;
     bool force_swdec;
+    enum mp_hwdec_role hwdec_role;
     struct vo *dr_vo; // for calling vo_get_image()
 };
 

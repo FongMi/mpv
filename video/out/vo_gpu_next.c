@@ -46,6 +46,9 @@ struct priv {
     struct mppl_video *renderer;
     struct stats_ctx *stats;
     bool frame_pending;
+    bool frame_dovi_fel;
+    uint64_t frame_fel_id;
+    uint64_t last_fel_frame_id;
 #if HAVE_ANDROID
     struct android_osd_overlay *osd_overlay;
 #endif
@@ -143,6 +146,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     struct mp_image_params target_params;
     bool rendered_video;
+    bool dovi_fel = frame->current && frame->current->hw_device_ref;
+    uint64_t previous_fel_frames =
+        dovi_fel ? mppl_video_get_dovi_fel_rendered(p->renderer) : 0;
     bool ok = mppl_video_render_frame(p->renderer, frame, &swframe, fb_depth,
                                       hint_mode == MPPL_VIDEO_HINT_NONE ? NULL : &hint,
                                       external_osd, &target_params,
@@ -150,6 +156,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     if (backend_error)
         vo_report_backend_error(vo);
     p->frame_pending = true;
+    p->frame_dovi_fel = ok && !backend_error && rendered_video && dovi_fel;
+    bool reconstructed_fel = p->frame_dovi_fel &&
+        mppl_video_get_dovi_fel_rendered(p->renderer) != previous_fel_frames;
+    p->frame_fel_id = reconstructed_fel ? frame->frame_id : 0;
 #if HAVE_ANDROID
     if (rendered_video)
         vo_android_surface_frame_drawn(vo, swframe.fbo->params.w,
@@ -179,6 +189,24 @@ static void publish_motion_info(struct vo *vo, struct mppl_video *renderer)
     vo_set_motion_info(vo, &info);
 }
 
+static void publish_dovi_fel_info(struct vo *vo, bool submitted)
+{
+    struct priv *p = vo->priv;
+    bool active = submitted && p->frame_dovi_fel;
+    bool new_frame = active && p->frame_fel_id > p->last_fel_frame_id;
+    // Only the VO thread writes this state.
+    if (active == vo->dovi_fel_active && !new_frame)
+        return;
+
+    mp_mutex_lock(&vo->params_mutex);
+    vo->dovi_fel_active = active;
+    if (new_frame) {
+        vo->dovi_fel_frames++;
+        p->last_fel_frame_id = p->frame_fel_id;
+    }
+    mp_mutex_unlock(&vo->params_mutex);
+}
+
 static void flip_page(struct vo *vo)
 {
     struct priv *p = vo->priv;
@@ -191,6 +219,7 @@ static void flip_page(struct vo *vo)
         stats_time_end(p->stats, "present-submit");
         if (pl_sw && !submitted)
             MP_ERR(vo, "Failed presenting frame!\n");
+        publish_dovi_fel_info(vo, submitted);
         p->frame_pending = false;
     }
 
@@ -285,6 +314,9 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     resize(vo);
     mp_mutex_lock(&vo->params_mutex);
     vo->target_params = NULL;
+    vo->dovi_fel_active = false;
+    if (params)
+        vo->dovi_fel_frames = 0;
     mp_mutex_unlock(&vo->params_mutex);
     return 0;
 }
@@ -374,6 +406,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
 
     case VOCTRL_RESET:
         mppl_video_reset(p->renderer);
+        p->frame_dovi_fel = false;
+        mp_mutex_lock(&vo->params_mutex);
+        vo->dovi_fel_active = false;
+        vo->dovi_fel_frames = 0;
+        mp_mutex_unlock(&vo->params_mutex);
         publish_motion_info(vo, p->renderer);
         return VO_TRUE;
 
@@ -455,8 +492,14 @@ static int preinit(struct vo *vo)
 {
     struct priv *p = vo->priv;
     struct ra_ctx_opts *ctx_opts = mp_get_config_group(vo, vo->global, &ra_ctx_conf);
-    ctx_opts->want_alpha = mppl_video_opts_want_alpha(vo->global);
-    p->ra_ctx = ra_ctx_create(vo, *ctx_opts);
+    struct ra_ctx_opts options = *ctx_opts;
+    options.want_alpha = mppl_video_opts_want_alpha(vo->global);
+    if (vo->extra.android_dovi_fel) {
+        static struct m_obj_settings androidvk[] = {{.name = "androidvk"}, {0}};
+        options.context_list = androidvk;
+        options.context_type_list = NULL;
+    }
+    p->ra_ctx = ra_ctx_create(vo, options);
     talloc_free(ctx_opts);
     if (!p->ra_ctx)
         return -1;

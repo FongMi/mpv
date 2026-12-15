@@ -1327,6 +1327,7 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
         .stream_flags = mpctx->open_url_flags,
         .stream_record = true,
         .is_top_level = true,
+        .dovi_fel_policy = mpctx->open_dovi_fel_policy,
         .allow_playlist_create = mpctx->playlist->num_entries <= 1 &&
                                  !mpctx->playlist->playlist_dir,
     };
@@ -1385,7 +1386,7 @@ static void cancel_open(struct MPContext *mpctx)
 
 // Setup all the field to open this url, and make sure a thread is running.
 static void start_open(struct MPContext *mpctx, char *url, int url_flags,
-                       bool for_prefetch)
+                       bool for_prefetch, enum demux_dovi_fel_policy dovi_fel_policy)
 {
     cancel_open(mpctx);
 
@@ -1399,6 +1400,7 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags,
     mpctx->open_format = talloc_strdup(NULL, mpctx->opts->demuxer_name);
     mpctx->open_url_flags = url_flags;
     mpctx->open_for_prefetch = for_prefetch && mpctx->opts->demuxer_thread;
+    mpctx->open_dovi_fel_policy = dovi_fel_policy;
     mpctx->demuxer_changed = false;
 
     if (mp_thread_create(&mpctx->open_thread, open_demux_thread, mpctx)) {
@@ -1409,21 +1411,37 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags,
     mpctx->open_active = true;
 }
 
-static void open_demux_reentrant(struct MPContext *mpctx)
+static enum demux_dovi_fel_policy dovi_fel_open_policy(struct MPContext *mpctx,
+                                                      const char *url, bool retry)
+{
+    if (retry)
+        return DEMUX_DOVI_FEL_COMPATIBLE;
+    // Closing a fdclose stream consumes the descriptor needed for a retry.
+    if (bstr_startswith0(bstr0(url), "fdclose://") ||
+        !android_dovi_fel_auto_enabled(mpctx))
+        return DEMUX_DOVI_FEL_NONE;
+    return mpctx->opts->vo->android_dolby_vision_output ==
+           ANDROID_DOLBY_VISION_OUTPUT_DIRECT
+        ? DEMUX_DOVI_FEL_TRY_NATIVE : DEMUX_DOVI_FEL_TRY_GPU;
+}
+
+static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_fel_retry)
 {
     char *url = mpctx->stream_open_filename;
+    enum demux_dovi_fel_policy policy = dovi_fel_open_policy(mpctx, url, dovi_fel_retry);
 
     if (mpctx->open_active) {
         bool done = atomic_load(&mpctx->open_done);
         bool failed = done && !mpctx->open_res_demuxer;
         bool correct_url = strcmp(mpctx->open_url, url) == 0;
 
-        if (correct_url && !mpctx->demuxer_changed && !failed) {
+        bool correct_policy = mpctx->open_dovi_fel_policy == policy;
+        if (correct_url && correct_policy && !mpctx->demuxer_changed && !failed) {
             MP_VERBOSE(mpctx, "Using prefetched/prefetching URL.\n");
         } else {
             if (correct_url && failed) {
                 MP_VERBOSE(mpctx, "Prefetched URL failed, retrying.\n");
-            } else if (mpctx->demuxer_changed) {
+            } else if (!correct_policy || mpctx->demuxer_changed) {
                 if (done) {
                     MP_VERBOSE(mpctx, "Dropping finished prefetch because demuxer options changed.\n");
                 } else {
@@ -1441,7 +1459,8 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (!mpctx->open_active)
-        start_open(mpctx, url, mpctx->playing->stream_flags, false);
+        start_open(mpctx, url, mpctx->playing->stream_flags, false,
+                   policy);
 
     // If thread failed to start, cancel the playback
     if (!mpctx->open_active)
@@ -1477,7 +1496,8 @@ void prefetch_next(struct MPContext *mpctx)
     struct playlist_entry *new_entry = mp_next_file(mpctx, +1, false, false);
     if (new_entry && new_entry->filename) {
         MP_VERBOSE(mpctx, "Prefetching: %s\n", new_entry->filename);
-        start_open(mpctx, new_entry->filename, new_entry->stream_flags, true);
+        start_open(mpctx, new_entry->filename, new_entry->stream_flags, true,
+                   dovi_fel_open_policy(mpctx, new_entry->filename, false));
     }
 }
 
@@ -1718,6 +1738,27 @@ bool track_uses_dovi_p7_hdr10_fallback(struct track *track)
                 DEMUX_DOVI_PROFILE7_HDR10);
 }
 
+bool track_requires_android_dovi_fel(struct MPContext *mpctx,
+                                     struct track *track)
+{
+#if HAVE_ANDROID
+    if (!track || !track->stream)
+        return false;
+    int mode = mpctx->opts->vo->android_dovi_fel;
+    if (mode == ANDROID_DOVI_FEL_AUTO)
+        return track->stream->try_android_dovi_fel &&
+               (!track->stream->prefer_android_dovi_p7 ||
+                mpctx->android_dolby_vision_direct_failed_track == track);
+    if (mode != ANDROID_DOVI_FEL_REQUIRE)
+        return false;
+    struct sh_stream *el = sh_stream_dependent_sibling(track->stream);
+    return mp_codec_params_source_dv_profile(track->stream->codec) == 7 ||
+           mp_codec_params_source_dv_profile(el ? el->codec : NULL) == 7;
+#else
+    return false;
+#endif
+}
+
 // Match enhancement-layer selection and pairing to the active video output.
 // Native Dolby Vision consumes the original bitstream directly; GPU output
 // needs the dependent EL stream selected and paired with decoded BL frames.
@@ -1736,6 +1777,7 @@ void update_vo_chain_el_state(struct MPContext *mpctx)
     // surface. Keep the dependent EL decoder off that surface.
     bool force_el_swdec =
         use_el && track && track->dec &&
+        !track_requires_android_dovi_fel(mpctx, track) &&
         mp_decoder_wrapper_control(track->dec, VDCTRL_GET_SELECTED_HWDEC,
                                    &hwdec) == CONTROL_TRUE &&
         hwdec && strcmp(hwdec, "mediacodec") == 0;
@@ -1946,6 +1988,10 @@ static void play_current_file(struct MPContext *mpctx)
     mp_assert(mpctx->playing);
     mp_assert(mpctx->playing->filename);
     mpctx->playing->reserved += 1;
+    bool dovi_fel_retry = mpctx->android_dovi_fel_retry_entry == mpctx->playing->id;
+    double dovi_fel_retry_pts = dovi_fel_retry ? mpctx->android_dovi_fel_retry_pts
+                                             : MP_NOPTS_VALUE;
+    mpctx->android_dovi_fel_retry_entry = 0;
 
     mpctx->filename = talloc_strdup(NULL, mpctx->playing->filename);
     mpctx->stream_open_filename = mpctx->filename;
@@ -1997,14 +2043,14 @@ static void play_current_file(struct MPContext *mpctx)
         goto terminate_playback;
     }
 
-    open_demux_reentrant(mpctx);
+    open_demux_reentrant(mpctx, dovi_fel_retry);
     if (!mpctx->stop_play && !mpctx->demuxer) {
         process_hooks(mpctx, "on_load_fail");
         if (strcmp(mpctx->stream_open_filename, mpctx->filename) != 0 &&
             !mpctx->stop_play)
         {
             mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
-            open_demux_reentrant(mpctx);
+            open_demux_reentrant(mpctx, dovi_fel_retry);
         }
     }
     if (!mpctx->demuxer || mpctx->stop_play)
@@ -2114,6 +2160,8 @@ static void play_current_file(struct MPContext *mpctx)
     update_playback_speed(mpctx);
 
     reinit_video_chain(mpctx);
+    if (mpctx->stop_play)
+        goto terminate_playback;
     reinit_audio_chain(mpctx);
     reinit_sub_all(mpctx);
     // An absent Surface must not hold audio after its output chain is prepared.
@@ -2190,13 +2238,17 @@ static void play_current_file(struct MPContext *mpctx)
 
     // (Not get_play_start_pts(), which would always trigger a seek.)
     double play_start_pts = rel_time_to_abs(mpctx, opts->play_start);
+    if (dovi_fel_retry_pts != MP_NOPTS_VALUE)
+        play_start_pts = dovi_fel_retry_pts;
 
     // Backward playback -> start from end by default.
     if (play_start_pts == MP_NOPTS_VALUE && opts->play_dir < 0)
         play_start_pts = get_start_time(mpctx, -1);
 
     if (play_start_pts != MP_NOPTS_VALUE) {
-        queue_seek(mpctx, MPSEEK_ABSOLUTE, play_start_pts, MPSEEK_DEFAULT, 0);
+        enum seek_precision precision = dovi_fel_retry_pts != MP_NOPTS_VALUE
+            ? MPSEEK_EXACT : MPSEEK_DEFAULT;
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, play_start_pts, precision, 0);
         execute_queued_seek(mpctx);
     }
 
@@ -2237,7 +2289,10 @@ terminate_playback:
     // time to uninit all, except global stuff:
     reinit_complex_filters(mpctx, true);
     uninit_audio_chain(mpctx);
-    uninit_video_chain(mpctx);
+    if (mpctx->android_dovi_fel_retry_entry)
+        uninit_video_out(mpctx);
+    else
+        uninit_video_chain(mpctx);
     uninit_sub_all(mpctx);
     if (!opts->gapless_audio && !mpctx->encode_lavc_ctx)
         uninit_audio_out(mpctx);
@@ -2295,8 +2350,12 @@ terminate_playback:
         break;
     }
     // Note that error_playing is meaningless in these cases.
-    case PT_NEXT_ENTRY:
     case PT_CURRENT_ENTRY:
+        end_event.reason = current && current == mpctx->playing &&
+                           current->id == mpctx->android_dovi_fel_retry_entry
+            ? MPV_END_FILE_REASON_RELOAD : MPV_END_FILE_REASON_STOP;
+        break;
+    case PT_NEXT_ENTRY:
     case PT_STOP:           end_event.reason = MPV_END_FILE_REASON_STOP; break;
     case PT_QUIT:           end_event.reason = MPV_END_FILE_REASON_QUIT; break;
     };
@@ -2318,7 +2377,7 @@ terminate_playback:
         mpctx->files_broken++;
     } else if (end_event.error < 0) {
         mpctx->files_errored++;
-    } else {
+    } else if (end_event.reason != MPV_END_FILE_REASON_RELOAD) {
         mpctx->files_played++;
     }
 

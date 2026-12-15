@@ -97,6 +97,14 @@ enum demux_dovi_profile7_mode {
     DEMUX_DOVI_PROFILE7_HDR10,
     DEMUX_DOVI_PROFILE7_P81,
     DEMUX_DOVI_PROFILE7_AUTO,
+    DEMUX_DOVI_PROFILE7_AUTO_HDR10,
+};
+
+enum demux_dovi_fel_policy {
+    DEMUX_DOVI_FEL_NONE,
+    DEMUX_DOVI_FEL_TRY_GPU,
+    DEMUX_DOVI_FEL_TRY_NATIVE,
+    DEMUX_DOVI_FEL_COMPATIBLE,
 };
 
 #define SEEK_FACTOR   (1 << 1)      // argument is in range [0,1]
@@ -241,6 +249,7 @@ struct demuxer_params {
     int stream_flags;
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
+    enum demux_dovi_fel_policy dovi_fel_policy;
     // result
     bool demuxer_failed;
 };
@@ -275,6 +284,7 @@ typedef struct demuxer {
     int stream_origin; // any STREAM_ORIGIN_* (set from source stream)
     bool access_references; // allow opening other files/URLs
     int depth; // demuxer depth, 0 for top-level
+    enum demux_dovi_fel_policy dovi_fel_policy;
 
     struct demux_opts *opts;
     struct m_config_cache *opts_cache;

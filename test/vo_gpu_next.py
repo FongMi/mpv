@@ -56,6 +56,8 @@ def generate(source, contracts, functions):
                             re.M).group()
                   for name in ('mp_image_params_equal',
                                'mp_image_params_static_equal')),
+        re.search(r'^#define RA_HWDEC_MAX_RETAINED_SURFACES .+$', hwdec, re.M).group(),
+        extract_structure(hwdec, 'ra_hwdec_surface'),
         extract_structure(hwdec, 'ra_hwdec_mapper'),
         extract_structure(video, 'hwdec_slot'),
         extract_structure(video, 'hwdec_snapshot'),

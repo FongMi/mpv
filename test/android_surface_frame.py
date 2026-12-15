@@ -46,6 +46,7 @@ def generate(root, output):
     source += function(command, "mp_property_android_surface_frame")
     source += function(core, "vo_has_rendered_frame")
     gpu = (root / "video/out/vo_gpu_next.c").read_text(encoding="utf-8")
+    source += function(gpu, "publish_dovi_fel_info")
     source += function(gpu, "flip_page").replace("flip_page(", "gpu_next_flip_page(", 1)
     renderer = (root / "video/out/gpu_next/video.c").read_text(encoding="utf-8")
     source += function(renderer, "mppl_video_resize")

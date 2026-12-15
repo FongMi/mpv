@@ -667,6 +667,8 @@ static bool choose_output_format(struct aimagereader_vk_convert *p,
 
     // Prefer the narrowest suitable format before choosing a backend. This
     // avoids widening 10-bit output to RGBA16F merely to retain compute.
+    if (p->mapper->owner->role != HWDEC_ROLE_DEFAULT)
+        num_candidates = 1; // Keep the conversion target in 10-bit UNORM.
     for (int n = 0; n < num_candidates; n++) {
         for (int i = 0; i < (int)MP_ARRAY_SIZE(backends); i++) {
             if ((required_backend == CONVERSION_BACKEND_NONE ||
@@ -1094,6 +1096,18 @@ static bool create_pipeline(
         p->GetPhysicalDeviceFormatProperties(
             p->vk->phys_device, props->format, &format_props);
         format_features = format_props.optimalTilingFeatures;
+        if (p->mapper->owner->role != HWDEC_ROLE_DEFAULT) {
+            VkFormatFeatureFlags x = props->suggestedXChromaOffset ==
+                VK_CHROMA_LOCATION_MIDPOINT ? VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT
+                                            : VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+            VkFormatFeatureFlags y = props->suggestedYChromaOffset ==
+                VK_CHROMA_LOCATION_MIDPOINT ? VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT
+                                            : VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+            if ((format_features & (x | y)) != (x | y)) {
+                mp_err(p->log, "FEL chroma siting is unsupported by the selected format.\n");
+                return false;
+            }
+        }
         bool linear_chroma =
             format_features &
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
@@ -1458,15 +1472,23 @@ static bool build_source_config(
     }
 
     aimagereader_vk_apply_data_space(&source->format_props, data_space);
+    bool require_fel = p->mapper->owner->role != HWDEC_ROLE_DEFAULT;
+    if (require_fel) {
+        if (!aimagereader_vk_fel_format(p->mapper, &source->format_props,
+                                        desc, crop))
+            return false;
+        if (source->format_props.format != VK_FORMAT_UNDEFINED)
+            source->format_props.externalFormat = 0;
+    }
     source->raw_dovi =
-        p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
+        require_fel || p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
     if (source->raw_dovi) {
         source->format_props.suggestedYcbcrModel =
             VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
         source->format_props.suggestedYcbcrRange =
             VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
     }
-    source->output_precision =
+    source->output_precision = require_fel ? OUTPUT_PRECISION_10_BIT :
         source_output_precision(p, desc, &source->format_props, data_space);
     source->sample_depth = source->output_precision == OUTPUT_PRECISION_8_BIT
         ? 8 : source->output_precision == OUTPUT_PRECISION_10_BIT ? 10 : 16;

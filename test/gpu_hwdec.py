@@ -12,11 +12,14 @@ def main():
     parser.add_argument('--generate', type=Path, required=True)
     args = parser.parse_args()
     source = args.source.read_text(encoding='utf-8')
-    match = re.search(r'^static bool copy_hwdec_plane\(.*?^}',
-                      source, re.M | re.S)
-    if not match:
-        raise ValueError('Missing production copy_hwdec_plane')
-    args.generate.write_text(match.group() + '\n', encoding='utf-8')
+    functions = []
+    for name in ('can_blit_hwdec_plane', 'find_unorm_snapshot_format',
+                 'copy_hwdec_plane'):
+        match = re.search(r'^static \w+ ' + name + r'\(.*?^}', source, re.M | re.S)
+        if not match:
+            raise ValueError(f'Missing production {name}')
+        functions.append(match.group())
+    args.generate.write_text('\n\n'.join(functions) + '\n', encoding='utf-8')
 
 
 if __name__ == '__main__':

@@ -24,8 +24,9 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/options.h>
 #include <libplacebo/renderer.h>
-#include <libplacebo/shaders/lut.h>
+#include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/icc.h>
+#include <libplacebo/shaders/lut.h>
 #include <libplacebo/utils/libav.h>
 #include <libplacebo/utils/frame_queue.h>
 
@@ -108,6 +109,7 @@ struct hwdec_slot {
     bool acquired;            // between acquire and release of a render pass
     pl_tex tex[4];            // plane textures of the current mapping
     pl_tex snapshot_spares[4];
+    int retained_surfaces;
 };
 
 enum motion_state {
@@ -138,11 +140,12 @@ struct mppl_video {
     struct hwdec_slot hwdec;
     struct hwdec_slot el_hwdec;
     pl_dispatch hwdec_dispatch;
-    bool recycle_hwdec_snapshots;
+    bool point_hwdec;
     // Owns a source waiting for an external image, before queue handoff.
     struct mp_image *pending_frame;
     struct source_frame **source_frames;
     int num_source_frames;
+    uint64_t dovi_fel_rendered;
     struct timer_pool *sw_upload_timer;
     struct mp_pass_perf sw_upload_perf;
 
@@ -695,6 +698,7 @@ static void update_overlays(struct mppl_video *p, struct mp_osd_res res,
 struct hwdec_snapshot {
     struct mp_image_params params;
     struct pl_frame frame;
+    struct ra_hwdec_surface *surface;
     bool mapped_coordinates;
     bool ready;
 };
@@ -1065,7 +1069,13 @@ static void destroy_hwdec_snapshot(pl_gpu gpu, struct hwdec_snapshot *snapshot)
 static void retire_hwdec_snapshot(struct mppl_video *p, struct hwdec_slot *s,
                                   struct hwdec_snapshot *snapshot)
 {
-    if (p->recycle_hwdec_snapshots) {
+    if (snapshot->surface) {
+        mp_assert(s->retained_surfaces > 0);
+        s->retained_surfaces--;
+        snapshot->surface->release(snapshot->surface);
+        return;
+    }
+    if (p->point_hwdec) {
         for (int n = 0; n < snapshot->frame.num_planes; n++) {
             // The source is unreferenced by the queue and the source cache.
             // The next copy records its overwrite on the same GPU.
@@ -1129,7 +1139,7 @@ static bool source_needs_snapshot(struct mppl_video *p, struct mp_image *image)
     for (int i = 0; i < MP_ARRAY_SIZE(layers); i++) {
         if (!layers[i])
             continue;
-        struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, layers[i]->imgfmt);
+        struct ra_hwdec *hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, layers[i]);
         const struct ra_hwdec_mapper_driver *driver =
             hwdec ? hwdec->driver->mapper : NULL;
         if (hwdec_driver_needs_snapshot(p, driver))
@@ -1147,7 +1157,7 @@ static bool source_consumes_decoder_output(struct mppl_video *p,
     for (int i = 0; i < MP_ARRAY_SIZE(layers); i++) {
         if (!layers[i])
             continue;
-        struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, layers[i]->imgfmt);
+        struct ra_hwdec *hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, layers[i]);
         if (hwdec && hwdec->driver->mapper &&
             hwdec->driver->mapper->consumes_source)
             return true;
@@ -1179,22 +1189,39 @@ static void clear_source_frames(struct mppl_video *p)
     p->num_source_frames = 0;
 }
 
+static bool can_blit_hwdec_plane(pl_tex tex)
+{
+    // External samplers can transform their storage during sampling.
+    return tex->params.blit_src && !tex->parent &&
+           !tex->params.format->num_planes &&
+           tex->sampler_type == PL_SAMPLER_NORMAL && !tex->sampler_signature &&
+           tex->params.format->type == PL_FMT_UNORM;
+}
+
+static pl_fmt find_unorm_snapshot_format(pl_gpu gpu, int components)
+{
+    // Preserve the fractional chroma produced by YCbCr reconstruction.
+    const enum pl_fmt_caps caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE |
+                                  PL_FMT_CAP_LINEAR;
+    for (int n = components; n <= 4; n++) {
+        pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, n, 16, 0, caps);
+        if (fmt)
+            return fmt;
+    }
+    return NULL;
+}
+
 // Preserve sampled plane values, not decoded RGB or display color. In
 // particular, UINT sampling must use libplacebo's storage-depth normalization.
 static bool copy_hwdec_plane(pl_gpu gpu, pl_dispatch dispatch, pl_tex src,
-                              int components, pl_tex *out)
+                             int components, bool raw_unorm, pl_tex *out)
 {
     if (!src || components < 1 || components > 4 ||
         components > src->params.format->num_components)
         return false;
 
     pl_fmt source_fmt = src->params.format;
-    // A regular UNORM image can be copied without re-encoding its bits.
-    // External samplers can transform their storage during sampling.
-    if (src->params.blit_src && !src->parent && !source_fmt->num_planes &&
-        src->sampler_type == PL_SAMPLER_NORMAL && !src->sampler_signature &&
-        source_fmt->type == PL_FMT_UNORM)
-    {
+    if (can_blit_hwdec_plane(src)) {
         if (!pl_tex_recreate(gpu, out, pl_tex_params(
                 .w = src->params.w,
                 .h = src->params.h,
@@ -1222,10 +1249,11 @@ static bool copy_hwdec_plane(pl_gpu gpu, pl_dispatch dispatch, pl_tex src,
         return false;
     }
 
-    pl_fmt fmt = NULL;
+    enum pl_fmt_caps caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE;
+    pl_fmt fmt = raw_unorm && source_fmt->type == PL_FMT_UNORM
+               ? find_unorm_snapshot_format(gpu, components) : NULL;
     for (int n = components; !fmt && n <= 4; n++) {
-        fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 32, 0,
-                          PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+        fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 32, 0, caps);
     }
     if (!fmt)
         return false;
@@ -1271,6 +1299,98 @@ static void describe_hwdec_frame(const struct ra_hwdec_mapper *mapper,
     pl_frame_set_chroma_location(frame, par.chroma_location);
 }
 
+static bool copy_fel_snapshot_planes(struct mppl_video *p,
+                                     struct hwdec_slot *slot,
+                                     const struct pl_frame *source,
+                                     struct pl_frame *out)
+{
+    const struct pl_plane *plane = &source->planes[0];
+    pl_tex src = plane->texture;
+    if (source->num_planes != 1 || plane->components != 3 || !src ||
+        src->params.format->num_components < 3 ||
+        src->params.format->type != PL_FMT_UNORM || can_blit_hwdec_plane(src))
+        return false;
+
+    // Only split a padded UNORM16 target. Keep the existing path when it
+    // already fits in six bytes per texel or requires a higher precision.
+    pl_fmt packed_fmt = find_unorm_snapshot_format(p->gpu, plane->components);
+    if (!packed_fmt || packed_fmt->internal_size <= 6)
+        return false;
+
+    const enum pl_fmt_caps caps = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE |
+                                  PL_FMT_CAP_LINEAR;
+    pl_fmt formats[] = {
+        pl_find_fmt(p->gpu, PL_FMT_UNORM, 1, 16, 0, caps),
+        pl_find_fmt(p->gpu, PL_FMT_UNORM, 2, 16, 0, caps),
+    };
+    if (!formats[0] || formats[0]->internal_size != 2 ||
+        !formats[1] || formats[1]->internal_size != 4)
+        return false;
+
+    const char *names[] = { "snapshot_r", "snapshot_gb" };
+    struct pl_shader_desc outputs[MP_ARRAY_SIZE(formats)];
+    int w = src->params.w, h = src->params.h;
+    for (int n = 0; n < MP_ARRAY_SIZE(formats); n++) {
+        pl_tex *tex = &slot->snapshot_spares[n];
+        if (!pl_tex_recreate(p->gpu, tex, pl_tex_params(
+                .w = w, .h = h, .format = formats[n], .sampleable = true,
+                .storable = true, .debug_tag = "split FEL snapshot",
+            )))
+            return false;
+        outputs[n] = (struct pl_shader_desc) {
+            .desc = {
+                .name = names[n],
+                .type = PL_DESC_STORAGE_IMG,
+                .access = PL_DESC_ACCESS_WRITEONLY,
+            },
+            .binding.object = *tex,
+        };
+    }
+
+    pl_shader shader = pl_dispatch_begin(p->hwdec_dispatch);
+    if (!pl_shader_sample_direct(shader, pl_sample_src(
+            .tex = src, .components = 3, .new_w = w, .new_h = h,
+        )) ||
+        !pl_shader_custom(shader, &(struct pl_custom_shader) {
+            .description = "Split FEL snapshot",
+            .body = "ivec2 pos = ivec2(gl_GlobalInvocationID.xy);\n"
+                    "if (all(lessThan(pos, imageSize(snapshot_r)))) {\n"
+                    "    imageStore(snapshot_r, pos, vec4(color.r, 0, 0, 1));\n"
+                    "    imageStore(snapshot_gb, pos, vec4(color.gb, 0, 1));\n"
+                    "}\n",
+            .input = PL_SHADER_SIG_COLOR,
+            .output = PL_SHADER_SIG_COLOR,
+            .descriptors = outputs,
+            .num_descriptors = MP_ARRAY_SIZE(outputs),
+            .compute = true,
+            .compute_group_size = {16, 16},
+        }))
+    {
+        pl_dispatch_abort(p->hwdec_dispatch, &shader);
+        return false;
+    }
+    if (!pl_dispatch_compute(p->hwdec_dispatch, pl_dispatch_compute_params(
+            .shader = &shader, .width = w, .height = h,
+        )))
+        return false;
+
+    // Transfer both textures only after the dispatch has been recorded.
+    out->num_planes = MP_ARRAY_SIZE(outputs);
+    for (int n = 0; n < out->num_planes; n++) {
+        out->planes[n] = *plane;
+        out->planes[n].texture = slot->snapshot_spares[n];
+        slot->snapshot_spares[n] = NULL;
+    }
+    out->planes[0].components = 1;
+    out->planes[0].component_mapping[1] = -1;
+    out->planes[0].component_mapping[2] = -1;
+    out->planes[1].components = 2;
+    out->planes[1].component_mapping[0] = plane->component_mapping[1];
+    out->planes[1].component_mapping[1] = plane->component_mapping[2];
+    out->planes[1].component_mapping[2] = -1;
+    return true;
+}
+
 static int snapshot_hwdec_frame(struct mppl_video *p, struct hwdec_slot *slot,
                                  struct ra_hwdec *hwdec, struct mp_image *owner,
                                  struct mp_image *mpi, bool measure,
@@ -1293,17 +1413,50 @@ static int snapshot_hwdec_frame(struct mppl_video *p, struct hwdec_slot *slot,
     bool ok = source.num_planes > 0 &&
               source.num_planes <= MP_ARRAY_SIZE(source.planes) &&
               slot_acquire(p, slot, owner, mpi, &source);
+    // Point sampling only needs the current and previously displayed sources.
+    // Keep a mapper slot free for retries and transitions to multi-frame use.
+    struct ra_hwdec_surface *surface = slot->mapper->surface;
+    if (ok && surface && !surface->retained && p->point_hwdec &&
+        slot->retained_surfaces < RA_HWDEC_MAX_RETAINED_SURFACES &&
+        hwdec->role == HWDEC_ROLE_DEFAULT && slot == &p->hwdec &&
+        !mpi->enhancement_layer)
+    {
+        surface->retained = true;
+        slot->retained_surfaces++;
+        snapshot.surface = surface;
+        snapshot.frame = source;
+        snapshot.ready = true;
+        slot_release(slot);
+        slot_release_owner(p, slot, owner);
+        *out = snapshot;
+        return 1;
+    }
     if (ok && !p->hwdec_dispatch)
         p->hwdec_dispatch = pl_dispatch_create(p->pllog, p->gpu);
     ok = ok && p->hwdec_dispatch;
     if (ok)
         pl_dispatch_reset_frame(p->hwdec_dispatch);
-    for (int n = 0; ok && n < source.num_planes; n++) {
+    bool fel_p010 = hwdec->role != HWDEC_ROLE_DEFAULT &&
+                    slot->mapper->dst_params_preserve_repr &&
+                    source.repr.bits.sample_depth == 10 &&
+                    source.repr.bits.color_depth == 10;
+    // Only an identity sampler guarantees normalized code values. Driver
+    // RGB conversion can produce out-of-range values that must stay float.
+    bool raw_unorm = fel_p010 ||
+        (surface && hwdec->role == HWDEC_ROLE_DEFAULT &&
+         slot->mapper->dst_params_preserve_repr &&
+         source.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION &&
+         (source.repr.bits.sample_depth == 8 ||
+          source.repr.bits.sample_depth == 10));
+    bool split = ok && fel_p010 &&
+                 copy_fel_snapshot_planes(p, slot, &source, &snapshot.frame);
+    for (int n = 0; !split && ok && n < source.num_planes; n++) {
         snapshot.frame.planes[n].texture = slot->snapshot_spares[n];
         slot->snapshot_spares[n] = NULL;
         ok = copy_hwdec_plane(p->gpu, p->hwdec_dispatch,
                               source.planes[n].texture,
                               source.planes[n].components,
+                              raw_unorm,
                               &snapshot.frame.planes[n].texture);
     }
     // The same GPU records the source reads, so the mapper's eventual release
@@ -1314,6 +1467,16 @@ static int snapshot_hwdec_frame(struct mppl_video *p, struct hwdec_slot *slot,
         destroy_hwdec_snapshot(p->gpu, &snapshot);
         p->hwdec_map_failed = true;
         return -1;
+    }
+    if (fel_p010 && !p->dovi_fel_rendered) {
+        const char *layer = hwdec->role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL";
+        if (split) {
+            MP_VERBOSE(p, "Profile 7 FEL %s snapshot: R16 + RG16\n", layer);
+        } else {
+            pl_fmt fmt = snapshot.frame.planes[0].texture->params.format;
+            MP_VERBOSE(p, "Profile 7 FEL %s snapshot: %s (%zu bytes/texel)\n",
+                       layer, fmt->name, fmt->internal_size);
+        }
     }
     snapshot.ready = true;
     *out = snapshot;
@@ -1660,7 +1823,7 @@ static bool prepare_native_frame(struct mp_image *mpi)
     pl_gpu gpu = p->gpu;
     struct pl_frame *frame = &fp->native_frame;
 
-    fp->hwdec = ra_hwdec_get(&p->hwdec_ctx, mpi->imgfmt);
+    fp->hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, mpi);
     if (fp->source && fp->source->snapshot.ready) {
         par = fp->source->snapshot.params;
         fp->mapped_coordinates = fp->source->snapshot.mapped_coordinates;
@@ -1745,7 +1908,7 @@ static bool prepare_native_frame(struct mp_image *mpi)
 
     if (mpi->enhancement_layer) {
         struct mp_image *el = mpi->enhancement_layer;
-        fp->el_hwdec = ra_hwdec_get(&p->hwdec_ctx, el->imgfmt);
+        fp->el_hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, el);
 
         struct mp_image_params el_par = el->params;
         bool el_ok = true;
@@ -2244,7 +2407,12 @@ static int preload_deferred_hwdec_frame(struct mppl_video *p,
     struct mp_image *source = fp->source ? fp->source->image : mpi;
     if (fp->source && fp->source->failed)
         return -1;
-    fp->hwdec = ra_hwdec_get(&p->hwdec_ctx, source->imgfmt);
+    fp->hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, source);
+    if (source->hw_device_ref &&
+        (!fp->hwdec || fp->hwdec->role != HWDEC_ROLE_DOVI_BL)) {
+        MP_ERR(p, "Profile 7 FEL BL endpoint is unavailable.\n");
+        return -1;
+    }
     const struct ra_hwdec_mapper_driver *driver =
         fp->hwdec ? fp->hwdec->driver->mapper : NULL;
     if (hwdec_driver_needs_snapshot(p, driver)) {
@@ -2267,7 +2435,12 @@ static int preload_deferred_hwdec_frame(struct mppl_video *p,
 #if PL_API_VER >= 367
     struct mp_image *el = source->enhancement_layer;
     if (el) {
-        fp->el_hwdec = ra_hwdec_get(&p->hwdec_ctx, el->imgfmt);
+        fp->el_hwdec = ra_hwdec_get_for_image(&p->hwdec_ctx, el);
+        if (source->hw_device_ref && (!fp->el_hwdec || !el->hw_device_ref ||
+            fp->el_hwdec->role != HWDEC_ROLE_DOVI_EL)) {
+            MP_ERR(p, "Profile 7 FEL EL endpoint is unavailable.\n");
+            return -1;
+        }
         const struct ra_hwdec_mapper_driver *el_driver =
             fp->el_hwdec ? fp->el_hwdec->driver->mapper : NULL;
         if (hwdec_driver_needs_snapshot(p, el_driver)) {
@@ -2778,6 +2951,24 @@ static bool motion_backend_failed(const struct mppl_video *p)
     return p->motion_fps && !p->motion && p->motion_state != MOTION_UNSUPPORTED;
 }
 
+static bool dovi_fel_render_options_ok(struct mppl_video *p)
+{
+    const struct gl_video_opts *opts = p->opts_cache->opts;
+    const struct user_lut *image_lut = &p->next_opts->image_lut;
+    if (opts->interpolation || p->motion_fps || p->pars->params.num_hooks ||
+        opts->scaler[SCALER_CSCALE].kernel.function != SCALER_INHERIT) {
+        MP_ERR(p, "Profile 7 FEL requires default chroma scaling and "
+                  "interpolation, FRC, and shaders disabled.\n");
+        return false;
+    }
+    if (image_lut->opt && image_lut->opt[0] &&
+        image_lut->type == PL_LUT_CONVERSION) {
+        MP_ERR(p, "A conversion image LUT replaces Profile 7 FEL decoding.\n");
+        return false;
+    }
+    return true;
+}
+
 bool mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
                             struct pl_color_space display_csp, float display_ref_luma,
                             bool *backend_error)
@@ -2788,7 +2979,8 @@ bool mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
     update_options(p);
     p->display_csp = display_csp;
     p->display_ref_luma = display_ref_luma;
-    if (motion_backend_failed(p)) {
+    if ((frame->current && frame->current->hw_device_ref &&
+         !dovi_fel_render_options_ok(p)) || motion_backend_failed(p)) {
         *backend_error = true;
         return false;
     }
@@ -2868,11 +3060,10 @@ bool mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
         }
     }
 
-    bool point_hwdec = frame->current && !motion && !can_interpolate &&
-                       !pars->params.frame_mixer && !queue_fields &&
-                       source_consumes_decoder_output(p, frame->current);
-    p->recycle_hwdec_snapshots = point_hwdec;
-    if (!point_hwdec) {
+    p->point_hwdec = frame->current && !motion && !can_interpolate &&
+                     !pars->params.frame_mixer && !queue_fields &&
+                     source_consumes_decoder_output(p, frame->current);
+    if (!p->point_hwdec) {
         clear_snapshot_spares(p, &p->hwdec);
         clear_snapshot_spares(p, &p->el_hwdec);
     }
@@ -2881,7 +3072,7 @@ bool mppl_video_begin_frame(struct mppl_video *p, struct vo_frame *frame,
 
     // Point sampling uses only the current source. Keep lookahead with the VO
     // until it is needed so the last rendered source can remain in the queue.
-    int num_frames = point_hwdec ? 1 : frame->num_frames;
+    int num_frames = p->point_hwdec ? 1 : frame->num_frames;
     for (int n = 0; n < num_frames; n++) {
         uint64_t id = frame->frame_id + n;
         bool reset = p->want_reset;
@@ -3280,11 +3471,16 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     bool render_ok = render_source_mix(p, frame, &mix, view_signatures, &target, &params,
                                        can_interpolate, &motion_result);
     stats_time_end(p->stats, "render");
+    bool require_fel = frame->current && frame->current->hw_device_ref;
+    if (require_fel && render_ok &&
+        (pl_renderer_get_errors(p->rr).errors &
+         (PL_RENDER_ERR_SAMPLING | PL_RENDER_ERR_FBO)))
+        render_ok = false;
     if (!render_ok) {
         if (p->motion)
             p->motion_state = MOTION_ERROR;
         MP_ERR(p, "Failed rendering frame!\n");
-        if (motion_result < 0 || deferred_hwdec_path_active(p))
+        if (require_fel || motion_result < 0 || deferred_hwdec_path_active(p))
             *backend_error = true;
         goto done;
     }
@@ -3304,6 +3500,13 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
         .rotate = target.rotation,
     };
 
+#if PL_API_VER >= 367
+    if (require_fel && ref_frame.enhancement_layer &&
+        (++p->dovi_fel_rendered - 1) % 128 == 0) {
+        MP_VERBOSE(p, "Profile 7 FEL rendered=%" PRIu64 " pts=%.6f\n",
+                   p->dovi_fel_rendered, frame->current->pts);
+    }
+#endif
     p->is_interpolated = p->motion ? motion_result > 0
                                  : pts_offset != 0 && mix.num_frames > 1;
     valid = true;
@@ -3353,6 +3556,12 @@ bool mppl_video_check_format(struct mppl_video *p, int format)
             }
         }
         return true;
+    }
+    for (int n = 0; n < p->hwdec_ctx.num_hwdecs; n++) {
+        struct ra_hwdec *endpoint = p->hwdec_ctx.hwdecs[n];
+        if (endpoint->role == HWDEC_ROLE_DOVI_BL &&
+            ra_hwdec_test_format(endpoint, format))
+            return dovi_fel_render_options_ok(p);
     }
 
     bool supported = format_supported(p, format, false);
@@ -3799,6 +4008,11 @@ bool mppl_video_showing_interpolated_frame(struct mppl_video *p)
     return p->is_interpolated;
 }
 
+uint64_t mppl_video_get_dovi_fel_rendered(struct mppl_video *p)
+{
+    return p->dovi_fel_rendered;
+}
+
 void mppl_video_reset(struct mppl_video *p)
 {
     // Defer until the first new frame (unique ID) actually arrives
@@ -3828,6 +4042,14 @@ void mppl_video_perfdata(struct mppl_video *p, struct voctrl_performance_data *p
 void mppl_video_load_hwdecs(struct mppl_video *p, struct mp_hwdec_devices *devs,
                             struct hwdec_imgfmt_request *params)
 {
+    if (params->role != HWDEC_ROLE_DEFAULT) {
+#if !defined(PL_HAVE_DOVI) || PL_API_VER < 367
+        MP_ERR(p, "Profile 7 FEL requires libplacebo enhancement-layer support.\n");
+        return;
+#endif
+        if (!dovi_fel_render_options_ok(p))
+            return;
+    }
     ra_hwdec_ctx_load_fmt(&p->hwdec_ctx, devs, params);
 }
 

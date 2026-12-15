@@ -137,7 +137,8 @@ const struct m_sub_options demux_conf = {
             {"preserve", DEMUX_DOVI_PROFILE7_PRESERVE},
             {"hdr10", DEMUX_DOVI_PROFILE7_HDR10},
             {"p81", DEMUX_DOVI_PROFILE7_P81},
-            {"auto", DEMUX_DOVI_PROFILE7_AUTO})},
+            {"auto", DEMUX_DOVI_PROFILE7_AUTO},
+            {"auto-hdr10", DEMUX_DOVI_PROFILE7_AUTO_HDR10})},
         {0}
     },
     .size = sizeof(struct demux_opts),
@@ -3663,6 +3664,7 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         .duration = -1,
         .live_state = DEMUX_LIVE_UNKNOWN,
         .depth = params->depth,
+        .dovi_fel_policy = params->dovi_fel_policy,
     };
 
     struct demux_internal *in = demuxer->in = talloc_ptrtype(demuxer, in);

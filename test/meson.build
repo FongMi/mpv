@@ -168,6 +168,8 @@ if features['lua']
              args: [files('stats_audio.lua'), files('../player/lua/stats.lua')])
         test('stats-motion', lua_test,
              args: [files('stats_motion.lua'), files('../player/lua/stats.lua')])
+        test('stats-dolby-vision', lua_test,
+             args: [files('stats_dolby_vision.lua'), files('../player/lua/stats.lua')])
     endif
 endif
 
@@ -311,6 +313,19 @@ aimage_mapper_header = custom_target('aimage-mapper-functions',
     command: [python, files('aimage_mapper.py'), '--generate', '@OUTPUT@'])
 aimage_mapper = executable('aimage-mapper', ['aimage_mapper.c', aimage_mapper_header])
 test('aimage-mapper', aimage_mapper)
+
+aimage_vulkan_headers = custom_target('aimage-vulkan-functions',
+    input: files('../video/out/hwdec/hwdec_aimagereader_vk_direct.c',
+                 '../video/out/gpu/hwdec.h'),
+    depend_files: files('vo_gpu_next.py'),
+    output: ['aimage_vulkan_functions.h', 'aimage_vulkan_types.h'],
+    command: [python, files('aimage_mapper.py'), '--vulkan',
+              '--source', '@INPUT0@', '--generate', '@OUTPUT0@'])
+foreach coupled : [false, true]
+    name = coupled ? 'aimage-vulkan-coupled' : 'aimage-vulkan'
+    test(name, executable(name, ['aimage_vulkan.c', aimage_vulkan_headers],
+        c_args: coupled ? ['-DPL_HAVE_VULKAN_YCBCR_COUPLED_FILTERS=1'] : []))
+endforeach
 
 aimage_timestamp_header = custom_target('aimage-timestamp-functions',
     input: files('../video/out/hwdec/hwdec_aimagereader.c'),
@@ -592,12 +607,25 @@ bluray_rate = executable('bluray-rate', ['bluray_rate.c', bluray_rate_header])
 test('bluray-rate', bluray_rate)
 
 dovi_bsf_header = custom_target('dovi-bsf-functions',
-    input: files('../demux/dovi_split.c', '../demux/demux.h'),
+    input: files('../demux/dovi_split.c', '../demux/demux.h', '../demux/demux_mkv.c'),
     depend_files: files('vo_android_frame.py'),
     output: 'dovi_bsf_functions.h',
     command: [python, files('dovi_bsf.py'), '--generate', '@OUTPUT@'])
 dovi_bsf = executable('dovi-bsf', ['dovi_bsf.c', dovi_bsf_header])
 test('dovi-bsf', dovi_bsf)
+
+dovi_fel_header = custom_target('dovi-fel-functions',
+    input: files('../video/hwdec.c', '../video/out/gpu/hwdec.c',
+                 '../filters/f_enhancement_pair.c',
+                 '../filters/f_decoder_wrapper.c',
+                 '../video/out/vo_gpu_next.c',
+                 '../video/out/hwdec/hwdec_aimagereader.c',
+                 '../video/out/hwdec/hwdec_aimagereader_vk.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'dovi_fel_functions.h',
+    command: [python, files('dovi_fel.py'), '--generate', '@OUTPUT@'])
+dovi_fel = executable('dovi-fel', ['dovi_fel.c', dovi_fel_header])
+test('dovi-fel', dovi_fel)
 
 disc_segment_headers = custom_target('disc-segment-functions',
     input: files('../demux/demux_disc.c', '../stream/stream.h'),

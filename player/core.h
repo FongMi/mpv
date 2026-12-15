@@ -26,6 +26,7 @@
 #include "audio/aframe.h"
 #include "clipboard/clipboard.h"
 #include "common/common.h"
+#include "demux/demux.h"
 #include "filters/f_output_chain.h"
 #include "filters/filter.h"
 #include "options/options.h"
@@ -350,6 +351,8 @@ typedef struct MPContext {
 
     struct vo *video_out;
     struct track *android_dolby_vision_direct_failed_track;
+    uint64_t android_dovi_fel_retry_entry;
+    double android_dovi_fel_retry_pts;
     // next_frame[0] is the next frame, next_frame[1] the one after that.
     // The +1 is for adding 1 additional frame in backstep mode.
     struct mp_image *next_frames[VO_MAX_REQ_FRAMES + 1];
@@ -493,6 +496,7 @@ typedef struct MPContext {
     char *open_format;
     int open_url_flags;
     bool open_for_prefetch;
+    enum demux_dovi_fel_policy open_dovi_fel_policy;
     bool demuxer_changed;
     // --- All fields below are owned by open_thread, unless open_done was set
     //     to true.
@@ -592,6 +596,9 @@ void prefetch_next(struct MPContext *mpctx);
 void update_lavfi_complex(struct MPContext *mpctx);
 void update_vo_chain_el_state(struct MPContext *mpctx);
 bool track_uses_dovi_p7_hdr10_fallback(struct track *track);
+bool android_dovi_fel_auto_enabled(struct MPContext *mpctx);
+bool track_requires_android_dovi_fel(struct MPContext *mpctx,
+                                     struct track *track);
 
 // main.c
 int mp_initialize(struct MPContext *mpctx, char **argv);

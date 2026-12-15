@@ -28,6 +28,7 @@
 #include "mpv_talloc.h"
 
 #include "common/msg.h"
+#include "common/playlist.h"
 #include "options/options.h"
 #include "options/m_config.h"
 #include "options/m_option.h"
@@ -70,12 +71,36 @@ static const char av_desync_help_text[] =
 "Consider trying `--profile=fast` and/or `--hwdec=auto` as they may help.\n"
 "\n";
 
+bool android_dovi_fel_auto_enabled(struct MPContext *mpctx)
+{
+#if HAVE_ANDROID && HAVE_ANDROID_MEDIA_NDK && HAVE_VULKAN
+    struct MPOpts *opts = mpctx->opts;
+    struct m_obj_settings *vo = opts->vo->video_driver_list;
+    const char *driver = vo ? vo[0].name : NULL;
+    return opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+           (!driver || !driver[0] || strcmp(driver, "gpu-next") == 0 ||
+            strcmp(driver, "gpu") == 0) &&
+           opts->play_dir > 0 && !mpctx->encode_lavc_ctx &&
+           !opts->gl_video_opts->interpolation &&
+           !(opts->lavfi_complex && opts->lavfi_complex[0]) &&
+           !(opts->vf_settings && opts->vf_settings[0].name) &&
+           vd_lavc_hwdec_api_preferred(opts, "mediacodec", "hevc");
+#else
+    return false;
+#endif
+}
+
 static bool recreate_video_filters(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
     struct vo_chain *vo_c = mpctx->vo_chain;
     mp_assert(vo_c);
 
+    if (track_requires_android_dovi_fel(mpctx, vo_c->track) &&
+        opts->vf_settings && opts->vf_settings[0].name) {
+        MP_ERR(mpctx, "Profile 7 FEL requires an unfiltered decoder output.\n");
+        return false;
+    }
     return mp_output_chain_update_filters(vo_c->filter, opts->vf_settings);
 }
 
@@ -188,6 +213,7 @@ void uninit_video_chain(struct MPContext *mpctx)
 int init_video_decoder(struct MPContext *mpctx, struct track *track)
 {
     mp_assert(!track->dec);
+    bool require_fel = track_requires_android_dovi_fel(mpctx, track);
     if (!track->stream)
         goto err_out;
 
@@ -201,11 +227,37 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
     if (track->vo_c)
         parent = track->vo_c->filter->f;
 
+#if HAVE_ANDROID
+    if (require_fel) {
+        bool auto_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO;
+        if (!track->vo_c || !track->demuxer ||
+            strcmp(track->vo_c->vo->driver->name, "gpu-next") != 0 ||
+            !sh_stream_dependent_sibling(track->stream) ||
+            (!auto_fel && track->demuxer->opts->dovi_profile7_mode !=
+                DEMUX_DOVI_PROFILE7_PRESERVE) ||
+            (!auto_fel && mpctx->opts->vo->android_dolby_vision_output !=
+                ANDROID_DOLBY_VISION_OUTPUT_CONFIGURED)) {
+            MP_ERR(mpctx, "Profile 7 FEL requires gpu-next/Vulkan, the preserved "
+                          "enhancement stream and configured Dolby Vision output.\n");
+            goto err_out;
+        }
+        if (mpctx->opts->play_dir < 0 ||
+            (mpctx->opts->lavfi_complex && mpctx->opts->lavfi_complex[0]) ||
+            (mpctx->opts->vf_settings && mpctx->opts->vf_settings[0].name)) {
+            MP_ERR(mpctx, "Profile 7 FEL requires forward playback and no video filters.\n");
+            goto err_out;
+        }
+        MP_VERBOSE(mpctx, "Profile 7 FEL requested=%s demux=preserve BL stream=%d\n",
+                   auto_fel ? "auto" : "require", track->stream->index);
+        mp_output_chain_require_dovi_fel(track->vo_c->filter);
+    }
+#endif
+
     track->dec = mp_decoder_wrapper_create(parent, track->stream);
     if (!track->dec)
         goto err_out;
 
-    if (sh_stream_dependent_sibling(track->stream))
+    if (!require_fel && sh_stream_dependent_sibling(track->stream))
         mp_decoder_wrapper_set_extra_hw_frames(track->dec, MP_ENHANCEMENT_PAIR_QUEUE_MAX);
 
     if (!mp_decoder_wrapper_reinit(track->dec))
@@ -219,6 +271,10 @@ err_out:
         mp_pin_disconnect(track->sink);
     track->sink = NULL;
     track->dec_failed = true;
+    if (require_fel && mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_REQUIRE) {
+        mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+        mpctx->stop_play = PT_ERROR;
+    }
     return 0;
 }
 
@@ -235,9 +291,41 @@ static bool is_android_dolby_vision_direct_output_active(struct MPContext *mpctx
     return mpctx->video_out && mpctx->video_out->extra.native_dovi_sink;
 }
 
+static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
+{
+    if (!track || !track->stream)
+        return false;
+    bool native_only = track->stream->prefer_android_dovi_p7 &&
+                       !track->stream->try_android_dovi_fel;
+    if (mpctx->opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_AUTO ||
+        (!track_requires_android_dovi_fel(mpctx, track) && !native_only) ||
+        !mpctx->playing || mpctx->playlist->current != mpctx->playing ||
+        !mpctx->demuxer || track->demuxer != mpctx->demuxer ||
+        !mpctx->demuxer->seekable || mpctx->stop_play)
+        return false;
+
+    MP_WARN(mpctx, "Profile 7 playback failed; reopening with the configured "
+                   "Dolby Vision demux policy.\n");
+    mpctx->android_dovi_fel_retry_entry = mpctx->playing->id;
+    mpctx->android_dovi_fel_retry_pts = mpctx->shown_vframes > 0
+        ? get_current_time(mpctx) : MP_NOPTS_VALUE;
+    mpctx->playing->reloading = true;
+    mpctx->stop_play = PT_CURRENT_ENTRY;
+    mp_wakeup_core(mpctx);
+    return true;
+}
+
 static void handle_video_init_failure(struct MPContext *mpctx,
                                       struct track *track)
 {
+    if ((mpctx->stop_play == PT_CURRENT_ENTRY && mpctx->android_dovi_fel_retry_entry) ||
+        retry_android_dovi_fel(mpctx, track))
+        return;
+    if (!mpctx->stop_play && track_requires_android_dovi_fel(mpctx, track)) {
+        mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+        mpctx->stop_play = PT_ERROR;
+    }
+
     if (is_android_dolby_vision_direct_output_active(mpctx) &&
         should_use_android_dolby_vision_direct_output(mpctx, track))
     {
@@ -341,6 +429,7 @@ bool wants_android_dolby_vision_direct_output(struct MPContext *mpctx,
 {
 #if HAVE_ANDROID
     return is_android_dolby_vision_track(track) &&
+           !track_requires_android_dovi_fel(mpctx, track) &&
            !track_uses_dovi_p7_hdr10_fallback(track) &&
            mpctx->opts->vo->android_dolby_vision_output ==
                ANDROID_DOLBY_VISION_OUTPUT_DIRECT &&
@@ -442,8 +531,11 @@ bool is_android_direct_output_active(struct MPContext *mpctx)
 
 bool android_video_output_changed(struct MPContext *mpctx, struct track *track)
 {
+    bool auto_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+                    track_requires_android_dovi_fel(mpctx, track);
     return mpctx->video_out &&
-           (is_android_direct_output_active(mpctx) !=
+           (mpctx->video_out->extra.android_dovi_fel != auto_fel ||
+            is_android_direct_output_active(mpctx) !=
                 should_use_android_direct_output(mpctx, track) ||
             is_android_dolby_vision_direct_output_active(mpctx) !=
                 should_use_android_dolby_vision_direct_output(mpctx, track));
@@ -487,7 +579,14 @@ static struct vo *init_video_out_for_track(struct MPContext *mpctx,
             return vo;
         MP_WARN(mpctx, "Direct Dolby Vision output is unavailable; "
                        "falling back to the configured video output.\n");
+        if (retry_android_dovi_fel(mpctx, track))
+            return NULL;
         mpctx->android_dolby_vision_direct_failed_track = track;
+    }
+    if (mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+        track_requires_android_dovi_fel(mpctx, track)) {
+        extra->android_dovi_fel = true;
+        return init_video_out_by_name(mpctx->global, extra, "gpu-next");
     }
     return init_best_video_out(mpctx->global, extra);
 }
@@ -941,6 +1040,9 @@ static bool fallback_from_android_dolby_vision_direct(
     if (!is_android_dolby_vision_direct_output_active(mpctx) ||
         !should_use_android_dolby_vision_direct_output(mpctx, track))
         return false;
+
+    if (retry_android_dovi_fel(mpctx, track))
+        return true;
 
     MP_WARN(mpctx, "Direct Dolby Vision output failed; retrying this track "
                    "through the configured video output.\n");
@@ -1433,8 +1535,11 @@ void write_video(struct MPContext *mpctx)
     struct vo_chain *vo_c = mpctx->vo_chain;
     struct vo *vo = vo_c->vo;
 
+    bool require_fel = track_requires_android_dovi_fel(mpctx, track);
+    if (vo_c->filter->failed_dovi_fel)
+        goto error;
     if (vo_query_backend_error(vo)) {
-        if (is_android_direct_output_active(mpctx))
+        if (require_fel || is_android_direct_output_active(mpctx))
             goto error;
         if (force_hwdec_fallback(mpctx))
             return;
@@ -1477,9 +1582,13 @@ void write_video(struct MPContext *mpctx)
     }
 
     if (r == VD_EOF) {
-        if (check_for_hwdec_fallback(mpctx))
+        if (vo_c->filter->failed_dovi_fel)
+            goto error;
+        if (!require_fel && check_for_hwdec_fallback(mpctx))
             return;
         if (check_for_forced_eof(mpctx)) {
+            if (require_fel)
+                goto error;
             if (fallback_from_android_dolby_vision_direct(mpctx, track))
                 return;
             uninit_video_chain(mpctx);
@@ -1722,8 +1831,15 @@ void write_video(struct MPContext *mpctx)
     return;
 
 error:
-    if (fallback_from_android_dolby_vision_direct(mpctx, track))
+    if (require_fel) {
+        if (retry_android_dovi_fel(mpctx, track))
+            return;
+        MP_ERR(mpctx, "Required Profile 7 FEL playback failed.\n");
+        mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+        mpctx->stop_play = PT_ERROR;
+    } else if (fallback_from_android_dolby_vision_direct(mpctx, track)) {
         return;
+    }
     MP_FATAL(mpctx, "Could not initialize video chain.\n");
     uninit_video_chain(mpctx);
     error_on_track(mpctx, track);

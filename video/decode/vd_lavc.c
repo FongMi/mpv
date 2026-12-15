@@ -98,6 +98,11 @@ static void set_decoder_avopts(struct mp_log *log, AVCodecContext *avctx,
                        option[1], gpu_dovi_mapping);
             continue;
         }
+        if (strcmp(option[0], "dovi_fel_layer") == 0) {
+            mp_verbose(log, "Ignoring user dovi_fel_layer=%s; "
+                            "the active decoder role sets it.\n", option[1]);
+            continue;
+        }
         mp_set_avopts(log, avctx, option);
     }
 
@@ -299,6 +304,8 @@ typedef struct lavc_ctx {
     struct vo *vo;
     struct mp_hwdec_devices *hwdec_devs;
     bool force_swdec;
+    enum mp_hwdec_role hwdec_role;
+    bool hwdec_gpu_dovi_mapping;
 
     // Wrapped AVHWDeviceContext* used for decoding.
     AVBufferRef *hwdec_dev;
@@ -611,16 +618,19 @@ static AVBufferRef *hwdec_create_dev(struct mp_filter *vd,
         int imgfmt = pixfmt2imgfmt(hwdec->pix_fmt);
         struct hwdec_imgfmt_request params = {
             .imgfmt = imgfmt,
+            .role = ctx->hwdec_role,
             .probing = autoprobe,
         };
         hwdec_devices_request_for_img_fmt(ctx->hwdec_devs, &params);
 
         const struct mp_hwdec_ctx *hw_ctx =
-            hwdec_devices_get_by_imgfmt_and_type(ctx->hwdec_devs, imgfmt,
-                                                 hwdec->lavc_device);
+            hwdec_devices_get_by_role(ctx->hwdec_devs, imgfmt,
+                                      hwdec->lavc_device, ctx->hwdec_role);
 
-        if (hw_ctx && hw_ctx->av_device_ref)
+        if (hw_ctx && hw_ctx->av_device_ref) {
+            ctx->hwdec_gpu_dovi_mapping = hw_ctx->supports_gpu_dovi_mapping;
             return av_buffer_ref(hw_ctx->av_device_ref);
+        }
     }
 
     return NULL;
@@ -634,11 +644,7 @@ static bool supports_gpu_dovi_mapping(vd_ffmpeg_ctx *ctx)
         ctx->hwdec.pix_fmt != AV_PIX_FMT_MEDIACODEC)
         return false;
 
-    const struct mp_hwdec_ctx *hwctx =
-        hwdec_devices_get_by_imgfmt_and_type(ctx->hwdec_devs,
-                                             IMGFMT_MEDIACODEC,
-                                             AV_HWDEVICE_TYPE_MEDIACODEC);
-    return hwctx && hwctx->supports_gpu_dovi_mapping;
+    return ctx->hwdec_dev && ctx->hwdec_gpu_dovi_mapping;
 }
 
 // Return whether only the software fallback policy changed. Drain every change
@@ -707,6 +713,16 @@ static void select_and_set_hwdec(struct mp_filter *vd)
                     }
                 }
                 if (already_attempted)
+                    continue;
+
+                if (ctx->codec->dovi_p7_no_mediacodec_copy &&
+                    strcmp(hwdec->method_name, "mediacodec-copy") == 0)
+                    continue;
+
+                if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT &&
+                    (hwdec->copying || !hwdec->use_hw_device ||
+                     hwdec->lavc_device != AV_HWDEVICE_TYPE_MEDIACODEC ||
+                     hwdec->pix_fmt != AV_PIX_FMT_MEDIACODEC))
                     continue;
 
                 if (direct_mediacodec && hwdec->copying) {
@@ -799,7 +815,11 @@ static void select_and_set_hwdec(struct mp_filter *vd)
     } else {
         // If software fallback is disabled and we get here, all hwdec must
         // have failed. Tell the ctx to always force an eof.
-        if (direct_mediacodec) {
+        if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
+            MP_ERR(vd, "Profile 7 FEL %s requires a Vulkan MediaCodec surface.\n",
+                   ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL");
+            ctx->force_eof = true;
+        } else if (direct_mediacodec) {
             MP_WARN(ctx, "Direct MediaCodec output requires hardware decoding.\n");
             ctx->force_eof = true;
         } else if (ctx->hwdec_opts->software_fallback == INT_MAX) {
@@ -1026,6 +1046,14 @@ static void init_avctx(struct mp_filter *vd)
     bool gpu_dovi_mapping = supports_gpu_dovi_mapping(ctx);
     set_decoder_avopts(vd->log, avctx, lavc_param->avopts,
                        native_dovi_sink, gpu_dovi_mapping);
+    if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
+        const char *layer = ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "el" : "bl";
+        if (av_opt_set(avctx, "dovi_fel_layer", layer, AV_OPT_SEARCH_CHILDREN) < 0) {
+            MP_ERR(vd, "FFmpeg lacks Profile 7 FEL MediaCodec support.\n");
+            goto error;
+        }
+        avctx->hwaccel_flags &= ~AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+    }
 
     // Do this after the above avopt handling in case it changes values
     ctx->skip_frame = avctx->skip_frame;
@@ -1388,7 +1416,8 @@ static void handle_err(struct mp_filter *vd)
 
     if (ctx->use_hwdec) {
         ctx->hwdec_fail_count += 1;
-        if (ctx->hwdec_fail_count >= hwdec_opts->software_fallback)
+        if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT ||
+            ctx->hwdec_fail_count >= hwdec_opts->software_fallback)
             ctx->hwdec_failed = true;
     }
 }
@@ -1503,6 +1532,17 @@ static int decode_frame(struct mp_filter *vd)
         return ret;
     }
 
+    if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
+        if (mpi->imgfmt != IMGFMT_MEDIACODEC || ctx->pic->pts == AV_NOPTS_VALUE ||
+            !(mpi->hw_device_ref = av_buffer_ref(ctx->hwdec_dev))) {
+            MP_ERR(vd, "Profile 7 FEL frame has no MediaCodec endpoint or PTS.\n");
+            av_frame_unref(ctx->pic);
+            talloc_free(mpi);
+            ctx->hwdec_failed = true;
+            return AVERROR_EXTERNAL;
+        }
+    }
+
     if (mpi->imgfmt == IMGFMT_CUDA && !mpi->planes[0]) {
         MP_ERR(vd, "CUDA frame without data. This is a FFmpeg bug.\n");
         talloc_free(mpi);
@@ -1535,19 +1575,18 @@ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
         ctx->sent_packets = NULL;
         ctx->num_sent_packets = 0;
 
-        /*
-         * We repeatedly force_fallback until we get an avctx, because there are
-         * certain hwdecs that are really full decoders, and so if these fail,
-         * they also fail to give us a valid avctx, and the early return path
-         * here will simply give up on decoding completely if there is no
-         * decoder. We should never hit an infinite loop as the hwdec list is
-         * finite and we will eventually exhaust it and fall back to software
-         * decoding (and in practice, most hwdecs are hwaccels and so the
-         * decoder will successfully init even if the hwaccel fails later.)
-         */
+        // Full hardware decoders may fail to open. Keep trying the remaining
+        // decoders until one opens or the fallback policy requires EOF.
         do {
             force_fallback(vd);
-        } while (!ctx->avctx);
+        } while (!ctx->avctx && !ctx->force_eof);
+
+        if (ctx->force_eof) {
+            for (int n = 0; n < num_pkts; n++)
+                talloc_free(pkts[n]);
+            talloc_free(pkts);
+            return AVERROR_EOF;
+        }
 
         ctx->requeue_packets = pkts;
         ctx->num_requeue_packets = num_pkts;
@@ -1633,6 +1672,11 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
     }
     case VDCTRL_GET_SELECTED_HWDEC:
         *(char **)arg = ctx->use_hwdec ? ctx->hwdec.method_name : NULL;
+        return CONTROL_TRUE;
+    case VDCTRL_GET_CODEC_NAME:
+        if (!ctx->avctx)
+            return CONTROL_FALSE;
+        *(const char **)arg = ctx->avctx->codec->name;
         return CONTROL_TRUE;
     case VDCTRL_FORCE_HWDEC_FALLBACK:
         if (ctx->use_hwdec) {
@@ -1727,6 +1771,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
         ctx->hwdec_devs = info->hwdec_devs;
         ctx->vo = info->dr_vo;
         ctx->force_swdec = info->force_swdec;
+        ctx->hwdec_role = info->hwdec_role;
     }
 
     reinit(vd);

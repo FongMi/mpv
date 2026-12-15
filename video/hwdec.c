@@ -38,13 +38,22 @@ struct mp_hwdec_ctx *hwdec_devices_get_by_imgfmt_and_type(struct mp_hwdec_device
                                                           int hw_imgfmt,
                                                           enum AVHWDeviceType device_type)
 {
+    return hwdec_devices_get_by_role(devs, hw_imgfmt, device_type,
+                                     HWDEC_ROLE_DEFAULT);
+}
+
+struct mp_hwdec_ctx *hwdec_devices_get_by_role(struct mp_hwdec_devices *devs,
+                                               int hw_imgfmt,
+                                               enum AVHWDeviceType device_type,
+                                               enum mp_hwdec_role role)
+{
     struct mp_hwdec_ctx *res = NULL;
     mp_mutex_lock(&devs->lock);
     for (int n = 0; n < devs->num_hwctxs; n++) {
         struct mp_hwdec_ctx *dev = devs->hwctxs[n];
         AVHWDeviceContext *hw_device_ctx =
             dev->av_device_ref ? (AVHWDeviceContext *)dev->av_device_ref->data : NULL;
-        if (dev->hw_imgfmt == hw_imgfmt &&
+        if (dev->role == role && dev->hw_imgfmt == hw_imgfmt &&
             (!hw_device_ctx || hw_device_ctx->type == device_type)) {
             res = dev;
             break;
@@ -62,7 +71,14 @@ struct mp_hwdec_ctx *hwdec_devices_get_first(struct mp_hwdec_devices *devs)
 struct mp_hwdec_ctx *hwdec_devices_get_n(struct mp_hwdec_devices *devs, int n)
 {
     mp_mutex_lock(&devs->lock);
-    struct mp_hwdec_ctx *res = n < devs->num_hwctxs ? devs->hwctxs[n] : NULL;
+    struct mp_hwdec_ctx *res = NULL;
+    for (int i = 0; i < devs->num_hwctxs; i++) {
+        struct mp_hwdec_ctx *dev = devs->hwctxs[i];
+        if (dev->role == HWDEC_ROLE_DEFAULT && n-- == 0) {
+            res = dev;
+            break;
+        }
+    }
     mp_mutex_unlock(&devs->lock);
     return res;
 }

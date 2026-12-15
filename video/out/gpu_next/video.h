@@ -81,6 +81,7 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                              struct mp_image_params *target_params,
                              bool *rendered_video, bool *backend_error);
 bool mppl_video_get_hdr_metadata(struct mppl_video *p, struct pl_hdr_metadata *out);
+uint64_t mppl_video_get_dovi_fel_rendered(struct mppl_video *p);
 enum pl_color_levels mppl_video_get_output_levels(struct mppl_video *p);
 bool mppl_video_prepare_decoder_flush(struct mppl_video *p, const struct vo_frame *frame);
 void mppl_video_report_motion_stats(struct mppl_video *p, bool submitted);

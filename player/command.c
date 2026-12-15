@@ -3361,6 +3361,52 @@ static int mp_property_motion_info(void *ctx, struct m_property *p, int action,
     return m_property_read_sub(props, action, arg);
 }
 
+static bool get_dovi_fel_state(MPContext *mpctx, uint64_t *frames)
+{
+    struct vo *vo = mpctx->video_out;
+    if (!vo || !vo_has_rendered_frame(vo))
+        return false;
+
+    mp_mutex_lock(&vo->params_mutex);
+    bool active = vo->dovi_fel_active;
+    if (frames)
+        *frames = vo->dovi_fel_frames;
+    mp_mutex_unlock(&vo->params_mutex);
+    return active;
+}
+
+static int mp_property_dovi_fel_active(void *ctx, struct m_property *p, int action,
+                                      void *arg)
+{
+    return m_property_bool_ro(action, arg, get_dovi_fel_state(ctx, NULL));
+}
+
+static int mp_property_dovi_fel_info(void *ctx, struct m_property *p, int action,
+                                    void *arg)
+{
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    MPContext *mpctx = ctx;
+    uint64_t frames;
+    if (!get_dovi_fel_state(mpctx, &frames))
+        return M_PROPERTY_UNAVAILABLE;
+
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    const char *bl_decoder =
+        mp_decoder_wrapper_get_codec_name(track ? track->dec : NULL);
+    const char *el_decoder = mpctx->vo_chain
+        ? mp_output_chain_get_el_decoder_name(mpctx->vo_chain->filter) : NULL;
+    struct m_sub_property props[] = {
+        {"bl-decoder", SUB_PROP_STR(bl_decoder), .unavailable = !bl_decoder},
+        {"el-decoder", SUB_PROP_STR(el_decoder), .unavailable = !el_decoder},
+        {"rendered-frames", SUB_PROP_INT64(frames)},
+        {0},
+    };
+    return m_property_read_sub(props, action, arg);
+}
+
 static int mp_property_perf_info(void *ctx, struct m_property *p, int action,
                                  void *arg)
 {
@@ -5150,6 +5196,8 @@ static const struct m_property mp_properties_base[] = {
 #endif
     {"vo-passes", mp_property_vo_passes},
     {"motion-interpolation-info", mp_property_motion_info},
+    {"dolby-vision-fel-active", mp_property_dovi_fel_active},
+    {"dolby-vision-fel-info", mp_property_dovi_fel_info},
     {"perf-info", mp_property_perf_info},
     {"current-vo", mp_property_vo},
     {"current-gpu-context", mp_property_gpu_context},
@@ -5298,7 +5346,7 @@ static const char *const *const mp_event_property_change[] = {
       "vf-metadata", "af-metadata", "sub-start", "sub-end", "secondary-sub-start",
       "secondary-sub-end", "sub-lines", "secondary-sub-lines", "video-out-params",
       "video-dec-params", "video-params", "deinterlace-active", "video-target-params",
-      "motion-interpolation-info"),
+      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info"),
     E(MP_EVENT_DURATION_UPDATE, "duration", "hls-ad-timeline"),
     E(MPV_EVENT_VIDEO_RECONFIG, "video-out-params", "video-params",
       "video-format", "video-codec", "video-bitrate", "dwidth", "dheight",
@@ -5306,7 +5354,7 @@ static const char *const *const mp_event_property_change[] = {
       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
       "window-id", "track-list", "current-tracks", "current-window-scale",
       "android-video-surface-transform-active", "android-video-surface-frame",
-      "motion-interpolation-info"),
+      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info"),
     E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
       "samplerate", "channels", "audio", "volume", "volume-gain", "mute",
       "current-ao", "audio-codec-name", "audio-params", "track-list", "current-tracks",
