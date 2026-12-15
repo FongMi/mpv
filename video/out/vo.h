@@ -273,6 +273,7 @@ struct vo_extra {
     void *wakeup_ctx;
     bool prefer_hdr_output;
     bool native_dovi_sink; // This output was selected for native Dolby Vision.
+    bool android_dovi_fel; // Use the Android Vulkan context for this output.
     int64_t retained_video_wid; // Surface with a buffer from the previous VO
 };
 
@@ -570,6 +571,9 @@ struct vo {
     struct mp_image_params *params;
     // Whether the VO sets the max_pq_y/avg_pq_y fields on draw_frame.
     bool has_peak_detect_values;
+    // Whether the current video is being submitted through the dual-decoder FEL path.
+    bool dovi_fel_active;
+    uint64_t dovi_fel_frames;
     // Target display parameters (VO is responsible for re-/setting)
     struct mp_image_params *target_params;
 

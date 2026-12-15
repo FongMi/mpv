@@ -76,6 +76,9 @@ struct vo {
     struct vo_driver *driver;
     void *priv;
     int dwidth, dheight;
+    int params_mutex;
+    bool dovi_fel_active;
+    uint64_t dovi_fel_frames;
     bool want_redraw;
 };
 struct mp_image_params { int unused; };
@@ -108,7 +111,8 @@ struct priv {
     struct ra_ctx *ra_ctx;
     struct mppl_video *renderer;
     void *stats;
-    bool frame_pending;
+    bool frame_pending, frame_dovi_fel;
+    uint64_t frame_fel_id, last_fel_frame_id;
     void *osd_overlay;
     bool submitted_video;
     int64_t video_wid;
@@ -292,7 +296,8 @@ static void swap_buffers(struct ra_swapchain *sw)
 void gpu_ctx_swap_buffers(struct gpu_ctx *context)
 {
     struct ra_swapchain *sw = context->ra_ctx->swapchain;
-    sw->fns->swap_buffers(sw);
+    if (strcmp(context->ra_ctx->fns->type, "opengl") == 0)
+        sw->fns->swap_buffers(sw);
 }
 static void vo_event(struct vo *vo, int event) { assert(!vo->in->lock); assert(event == 1); events++; }
 static void ANativeWindow_release(ANativeWindow *window) { window->refs--; }
@@ -583,6 +588,22 @@ int main(void)
     submit_ok = true;
     gpu_next_flip_page(&vo);
     assert(completed(&vo) == 7 && swaps == 2);
+
+    // Vulkan reports each reconstructed frame only after a successful submit.
+    ctx_fns.type = "vulkan";
+    driver.frame_dovi_fel = true;
+    driver.frame_fel_id = 1;
+    driver.frame_pending = true;
+    submit_ok = false;
+    gpu_next_flip_page(&vo);
+    assert(!vo.dovi_fel_active && !vo.dovi_fel_frames && !vo.params_mutex);
+    submit_ok = true;
+    for (int i = 0; i < 2; i++) {
+        driver.frame_pending = true;
+        gpu_next_flip_page(&vo);
+        assert(vo.dovi_fel_active && vo.dovi_fel_frames == 1 && !vo.params_mutex);
+    }
+    ctx_fns.type = "opengl";
 
     // Direct paused resize reuses a usable codec submission, without a second release.
     driver.submitted_video = true;

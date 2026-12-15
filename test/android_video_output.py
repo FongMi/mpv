@@ -21,6 +21,7 @@ def generate(root, output):
         source += function(video, name)
     direct_output = video.index("bool should_use_android_dolby_vision_direct_output(")
     source += function(video[direct_output:], "should_use_android_dolby_vision_direct_output")
+    source += function(video, "retry_android_dovi_fel")
     for name in ("is_android_dolby_vision_direct_output_active",
                  "android_video_output_changed", "init_video_out_for_track"):
         source += function(video, name)
@@ -49,7 +50,7 @@ def generate(root, output):
     start = loadfile.index("    reinit_video_chain(mpctx);", loadfile.index("static void play_current_file"))
     end = loadfile.index("    // For lavfi-complex mode", start)
     source += "static void test_prepare_outputs(struct MPContext *mpctx)\n{\n"
-    source += loadfile[start:end] + "}\n"
+    source += loadfile[start:end] + "terminate_playback:\n    return;\n}\n"
     switch = function(loadfile, "mp_switch_track_n")
     start = switch.index("    mpctx->current_track[order][type] = track;")
     end = switch.index("    mp_notify(mpctx, MP_EVENT_TRACK_SWITCHED", start)

@@ -185,7 +185,10 @@ static void user_wrapper_process(struct mp_filter *f)
     mp_assert(u->name);
 
     if (!u->failed && mp_filter_has_failed(u->f)) {
-        if (u == p->convert_wrapper) {
+        if (u == p->el_pair && p->stream_info.hwdec_role == HWDEC_ROLE_DOVI_BL) {
+            p->public.failed_dovi_fel = true;
+            mp_filter_wakeup(p->f);
+        } else if (u == p->convert_wrapper) {
             // This is a fuckup we can't ignore.
             MP_FATAL(p, "Cannot convert decoder/filter output to any format "
                      "supported by the output.\n");
@@ -203,7 +206,7 @@ static void user_wrapper_process(struct mp_filter *f)
         // if this wrapper forwarded EOF into the inner filter, that EOF may
         // be lost. Reset filter may have discarded this frame from failed filter.
         // Synthesize EOF so downstream doesn't stall indefinitely.
-        if (u == p->convert_wrapper || u->in_eof) {
+        if (p->public.failed_dovi_fel || u == p->convert_wrapper || u->in_eof) {
             if (mp_pin_in_needs_data(f->ppins[1])) {
                 if (!u->error_eof_sent)
                     mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
@@ -444,6 +447,19 @@ void mp_output_chain_set_vo(struct mp_output_chain *c, struct vo *vo)
     update_output_caps(p);
 }
 
+void mp_output_chain_require_dovi_fel(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    mp_assert(p->type == MP_OUTPUT_CHAIN_VIDEO);
+    p->stream_info.hwdec_role = HWDEC_ROLE_DOVI_BL;
+}
+
+const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    return p->el_pair ? mp_enhancement_pair_get_decoder_name(p->el_pair->f) : NULL;
+}
+
 void mp_output_chain_set_el_stream(struct mp_output_chain *c,
                                    struct sh_stream *el_sh,
                                    bool force_swdec)
@@ -452,8 +468,9 @@ void mp_output_chain_set_el_stream(struct mp_output_chain *c,
 
     mp_assert(p->type == MP_OUTPUT_CHAIN_VIDEO);
 
+    bool require_fel = p->stream_info.hwdec_role == HWDEC_ROLE_DOVI_BL;
     if (p->el_sh == el_sh && p->el_force_swdec == force_swdec &&
-        (!el_sh || p->el_pair))
+        ((!el_sh && !require_fel) || p->el_pair))
         return;
 
     if (p->el_pair) {
@@ -472,7 +489,8 @@ void mp_output_chain_set_el_stream(struct mp_output_chain *c,
     if (el_sh) {
         struct mp_user_filter *u = create_wrapper_filter(p);
         u->name = "el_pair";
-        u->f = mp_enhancement_pair_create(u->wrapper, el_sh, force_swdec);
+        u->f = mp_enhancement_pair_create(u->wrapper, el_sh,
+                                          force_swdec, require_fel);
         if (!u->f) {
             MP_WARN(p, "Failed to set up enhancement-layer pairing.\n");
             talloc_free(u->wrapper);
@@ -484,6 +502,7 @@ void mp_output_chain_set_el_stream(struct mp_output_chain *c,
         }
     }
 
+    c->failed_dovi_fel |= require_fel && !p->el_pair;
     relink_filter_list(p);
 }
 

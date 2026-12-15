@@ -37,7 +37,10 @@ struct sh_stream;
 // it is auto-selected by the demuxer when the BL is selected.
 //
 // 1 input pin (BL frames), 1 output pin (paired BL frames). Returns NULL
-// on init failure. The caller should fall back to BL-only rendering.
+// on init failure. With require_fel, missing residual or decoder errors
+// are reported as filter failures.
 struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
                                              struct sh_stream *el_sh,
-                                             bool force_swdec);
+                                             bool force_swdec,
+                                             bool require_fel);
+const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f);

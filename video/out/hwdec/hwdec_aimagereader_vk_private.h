@@ -6,6 +6,10 @@
 #include "hwdec_aimagereader_vk.h"
 
 int aimagereader_vk_format_depth(VkFormat format);
+bool aimagereader_vk_fel_format(
+    struct ra_hwdec_mapper *mapper,
+    VkAndroidHardwareBufferFormatPropertiesANDROID *props,
+    const AHardwareBuffer_Desc *desc, const AImageCropRect *crop);
 void aimagereader_vk_apply_data_space(
     VkAndroidHardwareBufferFormatPropertiesANDROID *props, int32_t data_space);
 

@@ -396,6 +396,14 @@ static void decf_reset(struct mp_filter *f)
     reset_decoder_state(p);
 }
 
+const char *mp_decoder_wrapper_get_codec_name(struct mp_decoder_wrapper *d)
+{
+    const char *name = NULL;
+    if (d)
+        mp_decoder_wrapper_control(d, VDCTRL_GET_CODEC_NAME, &name);
+    return name;
+}
+
 int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
                                enum dec_ctrl cmd, void *arg)
 {
@@ -1176,7 +1184,12 @@ static void process_output_frame(struct priv *p, struct mp_frame frame)
                 mp_image_params_static_equal(&p->last_format, &mpi->params));
         }
 
+        // Preserve the decoder's chroma siting for FEL. Opaque MediaCodec
+        // frames have no subsampling fields for the generic guess.
+        enum pl_chroma_location chroma_location = mpi->params.chroma_location;
         mpi->params = p->fixed_format;
+        if (mpi->hw_device_ref && mpi->imgfmt == IMGFMT_MEDIACODEC)
+            mpi->params.chroma_location = chroma_location;
         mpi->nominal_fps = p->fps;
     } else if (frame.type == MP_FRAME_AUDIO) {
         struct mp_aframe *aframe = frame.data;
@@ -1753,14 +1766,16 @@ struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
         goto error;
     }
 
-    if (p->queue_opts && p->queue_opts->use_queue) {
+    struct mp_stream_info *sinfo = mp_filter_find_stream_info(parent);
+    // Let the pairing filter and VO bound the decoded MediaCodec output pool.
+    if ((!sinfo || sinfo->hwdec_role == HWDEC_ROLE_DEFAULT) &&
+        p->queue_opts && p->queue_opts->use_queue) {
         p->queue = mp_async_queue_create();
         p->dec_dispatch = mp_dispatch_create(p);
         p->dec_root_filter = mp_filter_create_root(public_f->global);
         mp_filter_graph_set_wakeup_cb(p->dec_root_filter, wakeup_dec_thread, p);
         mp_dispatch_set_onlock_fn(p->dec_dispatch, onlock_dec_thread, p);
 
-        struct mp_stream_info *sinfo = mp_filter_find_stream_info(parent);
         if (sinfo) {
             p->dec_root_filter->stream_info = &p->stream_info;
             p->stream_info = (struct mp_stream_info){

@@ -118,6 +118,8 @@ typedef struct mp_image {
     struct AVBufferRef *bufs[MP_MAX_PLANES];
     // Points to AVHWFramesContext* (same as AVFrame.hw_frames_ctx)
     struct AVBufferRef *hwctx;
+    // Identifies the decoder's render endpoint even without a frames context.
+    struct AVBufferRef *hw_device_ref;
     // Embedded ICC profile, if any
     struct AVBufferRef *icc_profile;
     // Closed captions packet, if any (only after decoder)

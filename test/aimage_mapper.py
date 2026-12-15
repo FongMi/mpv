@@ -7,7 +7,7 @@ import re
 
 def generate(source, output, acquire=False):
     text = source.read_text(encoding="utf-8")
-    names = ("delete_image", "acquire_latest_image") if acquire else ("mapper_map",)
+    names = ("delete_image", "acquire_image") if acquire else ("mapper_map",)
     functions = []
     for name in names:
         match = re.search(r"^static (?:void|int|media_status_t) " + name +

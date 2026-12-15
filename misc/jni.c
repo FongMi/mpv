@@ -215,8 +215,10 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
         goto done;
 
     jint codec_count = (*env)->CallStaticIntMethod(env, list_class, count);
-    const int all_formats = MP_ANDROID_DOVI_P7 | MP_ANDROID_DOVI_P81 |
-                            MP_ANDROID_HEVC_MAIN10;
+    const int hevc_formats = MP_ANDROID_HEVC_MAIN10 |
+                            (hardware ? MP_ANDROID_FEL_MAIN10 : 0);
+    const int all_formats =
+        MP_ANDROID_DOVI_P7 | MP_ANDROID_DOVI_P81 | hevc_formats;
     // Match FFmpeg's ff_AMediaCodecList_getCodecNameByType selection order.
     // It selects the first decoder advertising each MIME/profile pair.
     // Later decoders cannot rescue a format the selected decoder cannot handle.
@@ -306,7 +308,7 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
             if ((dovi && (selected & (MP_ANDROID_DOVI_P7 |
                                       MP_ANDROID_DOVI_P81)) !=
                          (MP_ANDROID_DOVI_P7 | MP_ANDROID_DOVI_P81)) ||
-                (hevc && !(selected & MP_ANDROID_HEVC_MAIN10))) {
+                (hevc && (selected & hevc_formats) != hevc_formats)) {
                 jobject caps = (*env)->CallObjectMethod(env, info, caps_for_type,
                                                         type);
                 if (mp_jni_exception_check(env, 1, log) < 0) {
@@ -360,16 +362,21 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
                             width, height, fps, sdk, log))
                             supported |= MP_ANDROID_DOVI_P81;
                     }
-                } else if (caps && hevc && main10 &&
-                           !(selected & MP_ANDROID_HEVC_MAIN10)) {
-                    selected |= MP_ANDROID_HEVC_MAIN10;
-                    if (accelerated && !no_profiles &&
+                } else if (caps && hevc && main10) {
+                    // FFmpeg's FEL search skips codecs without hardware
+                    // acceleration or an explicitly advertised Main 10 profile.
+                    int matches = MP_ANDROID_HEVC_MAIN10;
+                    if (hardware && accelerated && !no_profiles)
+                        matches |= MP_ANDROID_FEL_MAIN10;
+                    matches &= ~selected;
+                    selected |= matches;
+                    if (matches && accelerated && !no_profiles &&
                         jni_video_format_supported(env,
                                 format_class, create,
                                 set_int, set_float, supports, caps, type,
                                 ANDROID_HEVC_MAIN10,
                                 width, height, fps, sdk, log))
-                        supported |= MP_ANDROID_HEVC_MAIN10;
+                        supported |= matches;
                 }
                 if (levels)
                     (*env)->DeleteLocalRef(env, levels);

@@ -1494,7 +1494,7 @@ static void handle_layered_video_group(demuxer_t *demuxer, AVStreamGroup *stg)
         }
         if (mode == DEMUX_DOVI_PROFILE7_P81 ||
             (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
-             demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_AUTO)) {
+             demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
             MP_INFO(demuxer, "Dolby Vision Profile 7: separate enhancement "
                              "track; using its HDR10 base track.\n");
             bl_sh->codec->dv_p7_hdr10_fallback = true;

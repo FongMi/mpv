@@ -96,10 +96,13 @@ enum dec_ctrl {
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
+    VDCTRL_GET_CODEC_NAME, // const char **, initialized decoder implementation
 };
 
 int mp_decoder_wrapper_control(struct mp_decoder_wrapper *d,
                                enum dec_ctrl cmd, void *arg);
+
+const char *mp_decoder_wrapper_get_codec_name(struct mp_decoder_wrapper *d);
 
 // Keep an asynchronous decoder from consuming packets while the caller seeks
 // and reinitializes it. Resume it before playback continues, unless the wrapper

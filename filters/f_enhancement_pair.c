@@ -28,8 +28,9 @@
 // PTS-match tolerance, in seconds.
 #define PTS_MATCH_TOLERANCE 1e-6
 
-// Number of frames hold for matching.
+// Number of frames to hold for matching.
 #define QUEUE_MAX MP_ENHANCEMENT_PAIR_QUEUE_MAX
+#define FEL_QUEUE_MAX 2
 
 struct priv {
     struct mp_decoder_wrapper *el_dec;
@@ -44,6 +45,10 @@ struct priv {
     bool bl_eof;
     bool el_eof;
     bool el_seen;
+    bool require_fel;
+    unsigned int fel_pairs;
+    unsigned int mel_pairs;
+    unsigned int stale_el;
 };
 
 static int pts_cmp(double a, double b)
@@ -58,9 +63,9 @@ static int pts_cmp(double a, double b)
 // Pull available frames from `pin` into `queue` until either no data is
 // ready or the queue is full. Sets *eof if the upstream signaled EOF.
 static void drain_pin(struct mp_filter *f, struct mp_pin *pin,
-                      struct mp_image ***queue, int *num, bool *eof)
+                      struct mp_image ***queue, int *num, bool *eof, int limit)
 {
-    while (!*eof && *num < QUEUE_MAX) {
+    while (!*eof && *num < limit) {
         if (!mp_pin_out_request_data(pin))
             return;
         struct mp_frame fr = mp_pin_out_read(pin);
@@ -124,14 +129,42 @@ static bool dovi_needs_el_pixels(const struct mp_image *img)
 #endif
 }
 
+static bool valid_fel_pair(const struct mp_image *bl, const struct mp_image *el)
+{
+    if (bl->imgfmt != IMGFMT_MEDIACODEC || !bl->hw_device_ref ||
+        el->imgfmt != IMGFMT_MEDIACODEC || !el->hw_device_ref ||
+        bl->hw_device_ref->buffer == el->hw_device_ref->buffer ||
+        ((bl->fields | el->fields) & MP_IMGFIELD_INTERLACED) ||
+        bl->params.no_dovi || bl->params.no_enhancement_layer ||
+        bl->params.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !bl->dovi)
+        return false;
+
+    // The renderer supports a whole-size or a half-size residual grid.
+    return (bl->w == el->w && bl->h == el->h) ||
+           (bl->w % 2 == 0 && bl->h % 2 == 0 &&
+            bl->w / 2 == el->w && bl->h / 2 == el->h);
+}
+
 static void pair_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
     struct mp_pin *in = f->ppins[0];
     struct mp_pin *out = f->ppins[1];
 
-    drain_pin(f, in, &p->bl_pending, &p->num_bl_pending, &p->bl_eof);
-    drain_pin(f, p->el_in, &p->el_pending, &p->num_el_pending, &p->el_eof);
+    if (p->require_fel && !mp_pin_in_needs_data(out))
+        return;
+    int limit = p->require_fel ? FEL_QUEUE_MAX : QUEUE_MAX;
+    drain_pin(f, in, &p->bl_pending, &p->num_bl_pending, &p->bl_eof, limit);
+    drain_pin(f, p->el_in, &p->el_pending, &p->num_el_pending, &p->el_eof, limit);
+    if (p->require_fel && p->el_eof) {
+        bool failed = false;
+        mp_decoder_wrapper_control(p->el_dec, VDCTRL_CHECK_FORCED_EOF, &failed);
+        if (failed) {
+            MP_ERR(f, "Profile 7 FEL enhancement decoder stopped.\n");
+            mp_filter_internal_mark_failed(f);
+            return;
+        }
+    }
     if (p->num_el_pending > 0)
         p->el_seen = true;
 
@@ -149,11 +182,22 @@ static void pair_process(struct mp_filter *f)
         int cmp = p->num_el_pending > 0
                 ? pts_cmp(p->el_pending[0]->pts, bl->pts) : 0;
 
+        if (p->require_fel &&
+            (bl->pts == MP_NOPTS_VALUE || (p->num_el_pending > 0 &&
+             p->el_pending[0]->pts == MP_NOPTS_VALUE))) {
+            MP_ERR(f, "Profile 7 FEL frame is missing its PTS.\n");
+            mp_filter_internal_mark_failed(f);
+            return;
+        }
+
         // EL older than BL: its BL partner already left or never arrived.
         if (p->num_el_pending > 0 && cmp < 0) {
+            p->stale_el++;
             MP_VERBOSE(f, "dropping stale EL %.6f (oldest BL %.6f)\n",
                        p->el_pending[0]->pts, bl->pts);
             pop_head(&p->el_pending, &p->num_el_pending);
+            // A full queue might have stopped requesting EL frames.
+            mp_filter_internal_mark_progress(f);
             continue;
         }
 
@@ -161,9 +205,18 @@ static void pair_process(struct mp_filter *f)
             struct mp_image *el = take_head(&p->el_pending, &p->num_el_pending);
             take_head(&p->bl_pending, &p->num_bl_pending);
             inherit_dovi_from_el(bl, el);
+            if (p->require_fel && !valid_fel_pair(bl, el)) {
+                MP_ERR(f, "Invalid Profile 7 FEL pair at PTS %.6f\n", bl->pts);
+                talloc_free(bl);
+                talloc_free(el);
+                mp_filter_internal_mark_failed(f);
+                return;
+            }
             if (bl->params.no_enhancement_layer || !dovi_needs_el_pixels(bl)) {
+                p->mel_pairs++;
                 talloc_free(el);
             } else {
+                p->fel_pairs++;
                 bl->enhancement_layer = el;
             }
             mp_pin_in_write(out, MAKE_FRAME(MP_FRAME_VIDEO, bl));
@@ -174,9 +227,16 @@ static void pair_process(struct mp_filter *f)
         // evidence no EL is coming.
         bool give_up = p->el_eof ||
                        (p->num_el_pending > 0 && cmp > 0) ||
-                       (p->num_bl_pending >= QUEUE_MAX && p->el_seen);
+                       (!p->require_fel && p->num_bl_pending >= limit &&
+                        p->el_seen);
         if (!give_up)
             return;
+
+        if (p->require_fel) {
+            MP_ERR(f, "Profile 7 FEL residual missing at PTS %.6f\n", bl->pts);
+            mp_filter_internal_mark_failed(f);
+            return;
+        }
 
         MP_VERBOSE(f, "emitting BL %.6f alone (%s; bl_pending=%d el_pending=%d"
                    " el head %.6f)\n", bl->pts,
@@ -210,6 +270,9 @@ static void pair_destroy(struct mp_filter *f)
         pop_head(&p->bl_pending, &p->num_bl_pending);
     while (p->num_el_pending)
         pop_head(&p->el_pending, &p->num_el_pending);
+    if (p->require_fel)
+        MP_VERBOSE(f, "Profile 7 pairing: FEL=%u MEL=%u stale EL=%u\n",
+                   p->fel_pairs, p->mel_pairs, p->stale_el);
     // el_dec->f is a child filter, freed by the framework after this returns.
 }
 
@@ -221,9 +284,16 @@ static const struct mp_filter_info pair_filter = {
     .destroy = pair_destroy,
 };
 
+const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+    return mp_decoder_wrapper_get_codec_name(p->el_dec);
+}
+
 struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
                                              struct sh_stream *el_sh,
-                                             bool force_swdec)
+                                             bool force_swdec,
+                                             bool require_fel)
 {
     if (!el_sh)
         return NULL;
@@ -235,26 +305,35 @@ struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
     mp_filter_add_pin(f, MP_PIN_OUT, "out");
 
     struct priv *p = f->priv;
-    if (force_swdec) {
+    p->require_fel = require_fel;
+    if (force_swdec || require_fel) {
         struct mp_stream_info *parent_info = mp_filter_find_stream_info(f);
         struct mp_stream_info *info = talloc_zero(f, struct mp_stream_info);
         if (parent_info)
             *info = *parent_info;
-        info->force_swdec = true;
+        info->force_swdec = force_swdec;
+        info->hwdec_role = require_fel ? HWDEC_ROLE_DOVI_EL : HWDEC_ROLE_DEFAULT;
         f->stream_info = info;
-        MP_INFO(f, "Using software decoding for the Dolby Vision "
-                   "enhancement layer to avoid sharing a MediaCodec "
-                   "output surface.\n");
+        if (force_swdec) {
+            MP_INFO(f, "Using software decoding for the Dolby Vision "
+                       "enhancement layer to avoid sharing a MediaCodec "
+                       "output surface.\n");
+        }
     }
     p->el_dec = mp_decoder_wrapper_create(f, el_sh);
-    if (p->el_dec)
+    if (p->el_dec && !require_fel)
         mp_decoder_wrapper_set_extra_hw_frames(p->el_dec, QUEUE_MAX);
     if (!p->el_dec || !mp_decoder_wrapper_reinit(p->el_dec)) {
-        MP_WARN(f, "Failed to set up enhancement-layer decoder; "
-                "rendering base layer only.\n");
+        if (!require_fel) {
+            MP_WARN(f, "Failed to set up enhancement-layer decoder; "
+                    "rendering base layer only.\n");
+        }
         talloc_free(f);
         return NULL;
     }
+    if (require_fel)
+        MP_VERBOSE(f, "Profile 7 FEL EL stream=%d queued frames per layer=%d\n",
+                   el_sh->index, FEL_QUEUE_MAX);
     p->el_in = p->el_dec->f->pins[0];
     mp_pin_set_manual_connection_for(p->el_in, f);
 

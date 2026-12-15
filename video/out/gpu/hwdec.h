@@ -36,6 +36,8 @@ void ra_hwdec_ctx_load_fmt(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *de
 
 // Gets the right `ra_hwdec` for a format, if any
 struct ra_hwdec *ra_hwdec_get(struct ra_hwdec_ctx *ctx, int imgfmt);
+struct ra_hwdec *ra_hwdec_get_for_image(struct ra_hwdec_ctx *ctx,
+                                        const struct mp_image *image);
 
 struct ra_hwdec {
     const struct ra_hwdec_driver *driver;
@@ -43,6 +45,9 @@ struct ra_hwdec {
     struct mpv_global *global;
     struct ra_ctx *ra_ctx;
     struct mp_hwdec_devices *devs;
+    enum mp_hwdec_role role;
+    // Borrowed from the driver for endpoint lookup on the VO thread.
+    AVBufferRef *av_device_ref;
     // GLSL extensions required to sample textures from this.
     const char **glsl_extensions;
     // For free use by hwdec driver
@@ -173,13 +178,6 @@ struct ra_hwdec_driver {
 };
 
 extern const struct ra_hwdec_driver *const ra_hwdec_drivers[];
-
-struct ra_hwdec *ra_hwdec_load_driver(struct ra_ctx *ra_ctx,
-                                      struct mp_log *log,
-                                      struct mpv_global *global,
-                                      struct mp_hwdec_devices *devs,
-                                      const struct ra_hwdec_driver *drv,
-                                      bool is_auto);
 
 void ra_hwdec_uninit(struct ra_hwdec *hwdec);
 
