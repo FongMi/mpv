@@ -62,6 +62,52 @@ int aimagereader_vk_format_depth(VkFormat format)
     }
 }
 
+bool aimagereader_vk_fel_format(
+    struct ra_hwdec_mapper *mapper,
+    VkAndroidHardwareBufferFormatPropertiesANDROID *props,
+    const AHardwareBuffer_Desc *desc, const AImageCropRect *crop)
+{
+    bool external = props->format == VK_FORMAT_UNDEFINED &&
+                    props->externalFormat &&
+                    desc->format == AHARDWAREBUFFER_FORMAT_YCbCr_P010;
+    if (!external &&
+        props->format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+        props->format != VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16) {
+        MP_ERR(mapper, "FEL requires a known Vulkan 10-bit 4:2:0 format "
+               "(AHB %#x, Vulkan %d).\n", desc->format, props->format);
+        return false;
+    }
+    if (((crop->left | crop->top) & 1) ||
+        crop->right - crop->left != mapper->src_params.w ||
+        crop->bottom - crop->top != mapper->src_params.h) {
+        MP_ERR(mapper, "FEL AImage crop disagrees with the decoded YUV grid.\n");
+        return false;
+    }
+
+    enum pl_chroma_location loc = mapper->src_params.chroma_location;
+    float x, y;
+    pl_chroma_location_offset(loc, &x, &y);
+    if (loc == PL_CHROMA_UNKNOWN || x > 0 || y > 0) {
+        MP_ERR(mapper, "FEL chroma siting is unavailable for Vulkan sampling.\n");
+        return false;
+    }
+    props->suggestedXChromaOffset = x < 0
+        ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT;
+    props->suggestedYChromaOffset = y < 0
+        ? VK_CHROMA_LOCATION_COSITED_EVEN : VK_CHROMA_LOCATION_MIDPOINT;
+    VkFormatFeatureFlags chroma_features =
+        (x < 0 || y < 0 ? VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT : 0) |
+        (x == 0 || y == 0 ? VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT : 0);
+    if (external && (props->formatFeatures & chroma_features) != chroma_features) {
+        MP_ERR(mapper, "FEL external P010 lacks the required chroma siting.\n");
+        return false;
+    }
+    props->samplerYcbcrConversionComponents = (VkComponentMapping) {0};
+    props->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
+    props->suggestedYcbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    return true;
+}
+
 void aimagereader_vk_apply_data_space(
     VkAndroidHardwareBufferFormatPropertiesANDROID *props,
     int32_t data_space)

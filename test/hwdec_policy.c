@@ -38,7 +38,12 @@
 #include "hwdec_policy_functions.h"
 #undef HWDEC_POLICY_TYPES
 
-typedef struct AVCodecContext { int has_b_frames; } AVCodecContext;
+enum mp_hwdec_role { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_BL, HWDEC_ROLE_DOVI_EL };
+typedef struct AVCodec { const char *name; } AVCodec;
+typedef struct AVCodecContext {
+    int has_b_frames;
+    const AVCodec *codec;
+} AVCodecContext;
 struct m_config_cache {
     struct hwdec_opts *current, *cached;
     int changes[8], num_changes, next_change;
@@ -50,6 +55,7 @@ typedef struct {
     struct { char *method_name; } hwdec;
     bool use_hwdec, hwdec_failed, hwdec_request_reinit, force_eof;
     bool hwdec_notified;
+    enum mp_hwdec_role hwdec_role;
     int hwdec_fail_count, framedrop_flags, extra_hw_frames_hint;
 } vd_ffmpeg_ctx;
 struct mp_filter { void *priv; };
@@ -299,6 +305,31 @@ static void set_api(struct fixture *f, char **api)
     assert(f->cached.hwdec_api == api);
 }
 
+static void test_codec_name(void)
+{
+    struct fixture f;
+    init_fixture(&f, true);
+    const AVCodec codec = {.name = "hevc_mediacodec"};
+    f.avctx.codec = &codec;
+    const char *name = NULL;
+    assert(control(&f.decoder_filter, VDCTRL_GET_CODEC_NAME, &name) == CONTROL_TRUE);
+    assert(name == codec.name);
+    f.ctx.avctx = NULL;
+    assert(control(&f.decoder_filter, VDCTRL_GET_CODEC_NAME, &name) == CONTROL_FALSE);
+}
+
+static void test_fel_failure(void)
+{
+    const enum mp_hwdec_role roles[] = {HWDEC_ROLE_DOVI_BL, HWDEC_ROLE_DOVI_EL};
+    for (int i = 0; i < 2; i++) {
+        struct fixture f;
+        init_fixture(&f, true);
+        f.ctx.hwdec_role = roles[i];
+        handle_err(&f.decoder_filter);
+        assert(f.ctx.hwdec_failed && f.ctx.hwdec_fail_count == 1);
+    }
+}
+
 static void test_mode_switches(void)
 {
     struct fixture f;
@@ -475,6 +506,8 @@ static void test_group(void)
 
 int main(void)
 {
+    test_codec_name();
+    test_fel_failure();
     test_mode_switches();
     test_pending_selection();
     test_recovery();

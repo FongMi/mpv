@@ -26,6 +26,8 @@
 #define MP_VERBOSE(...) ((void)0)
 #define mp_assert assert
 
+enum { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_BL };
+typedef struct { const void *buffer; } AVBufferRef;
 typedef int AImage;
 typedef int AHardwareBuffer;
 typedef int AImageCropRect;
@@ -42,6 +44,7 @@ struct pollfd {
 };
 struct mp_image {
     int imgfmt;
+    AVBufferRef *hw_device_ref;
     void *planes[4];
 };
 struct texture {
@@ -51,6 +54,7 @@ struct texture {
 };
 struct ra_hwdec_mapper;
 struct priv_owner {
+    struct { AVBufferRef *av_device_ref; } hwctx;
     int (*AImage_getHardwareBuffer)(AImage *, AHardwareBuffer **);
     int (*AImage_getDataSpace)(AImage *, int32_t *);
     int (*AImage_getCropRect)(AImage *, AImageCropRect *);
@@ -58,6 +62,7 @@ struct priv_owner {
     void (*AHardwareBuffer_describe)(AHardwareBuffer *, AHardwareBuffer_Desc *);
 };
 struct owner {
+    int role;
     struct priv_owner *priv;
 };
 struct priv {
@@ -120,11 +125,23 @@ static bool aimagereader_vk_reuse(void *p, struct mp_image *frame)
     return vk_current && vk_current->planes[3] == frame->planes[3];
 }
 
-static int acquire_latest_image(struct ra_hwdec_mapper *m, AImage **out, int *fd,
-                                int64_t pts)
+static int render_fel_output(struct priv_owner *owner, AVMediaCodecBuffer *buf,
+                             int64_t *timestamp_ns)
 {
-    assert(m->priv->pending_frame == m->src);
-    assert(pts == *(AVMediaCodecBuffer *)m->src->planes[3] * INT64_C(1000));
+    assert(owner->hwctx.av_device_ref && buf);
+    *timestamp_ns = 123000;
+    release_calls++;
+    return release_status;
+}
+
+static int acquire_image(struct ra_hwdec_mapper *m, AImage **out, int *fd, int64_t pts)
+{
+    if (m->owner->role == HWDEC_ROLE_DEFAULT) {
+        assert(m->priv->pending_frame == m->src);
+        assert(pts == *(AVMediaCodecBuffer *)m->src->planes[3] * INT64_C(1000));
+    } else {
+        assert(!m->priv->pending_frame && pts == 123000);
+    }
     acquire_calls++;
     *out = acquire_status == AMEDIA_OK ? &image : NULL;
     *fd = -1;
@@ -317,6 +334,23 @@ int main(int argc, char **argv)
             assert(!fresh.pending_frame);
         }
         timestamp_status = 0;
+        if (backend == MAPPER_BACKEND_VULKAN) {
+            AVBufferRef device = {.buffer = &owner};
+            AVBufferRef frame = {.buffer = &p};
+            owner.hwctx.av_device_ref = &device;
+            hwdec.role = HWDEC_ROLE_DOVI_BL;
+            mapper.src->hw_device_ref = &frame;
+            releases = release_calls;
+            assert(mapper_map(&mapper) == -1 && release_calls == releases);
+            frame.buffer = device.buffer;
+            acquire_status = AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+            assert(mapper_map(&mapper) == -1 && !fresh.pending_frame);
+            assert(release_calls == releases + 1);
+            mapper.src = &frames[0];
+            mapper.src->hw_device_ref = &frame;
+            acquire_status = AMEDIA_OK;
+            assert(mapper_map(&mapper) == 0 && vk_current == mapper.src);
+        }
         printf("AImageReader backend=%d: identity, fatal unavailable, pending and "
                "errors passed\n",
                backend);

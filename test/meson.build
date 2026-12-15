@@ -599,12 +599,25 @@ bluray_rate = executable('bluray-rate', ['bluray_rate.c', bluray_rate_header])
 test('bluray-rate', bluray_rate)
 
 dovi_bsf_header = custom_target('dovi-bsf-functions',
-    input: files('../demux/dovi_split.c', '../demux/demux.h'),
+    input: files('../demux/dovi_split.c', '../demux/demux.h', '../demux/demux_mkv.c'),
     depend_files: files('vo_android_frame.py'),
     output: 'dovi_bsf_functions.h',
     command: [python, files('dovi_bsf.py'), '--generate', '@OUTPUT@'])
 dovi_bsf = executable('dovi-bsf', ['dovi_bsf.c', dovi_bsf_header])
 test('dovi-bsf', dovi_bsf)
+
+dovi_fel_header = custom_target('dovi-fel-functions',
+    input: files('../video/hwdec.c', '../video/out/gpu/hwdec.c',
+                 '../filters/f_enhancement_pair.c',
+                 '../filters/f_decoder_wrapper.c',
+                 '../video/out/vo_gpu_next.c',
+                 '../video/out/hwdec/hwdec_aimagereader.c',
+                 '../video/out/hwdec/hwdec_aimagereader_vk.c'),
+    depend_files: files('vo_android_frame.py'),
+    output: 'dovi_fel_functions.h',
+    command: [python, files('dovi_fel.py'), '--generate', '@OUTPUT@'])
+dovi_fel = executable('dovi-fel', ['dovi_fel.c', dovi_fel_header])
+test('dovi-fel', dovi_fel)
 
 disc_segment_headers = custom_target('disc-segment-functions',
     input: files('../demux/demux_disc.c', '../stream/stream.h'),

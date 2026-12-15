@@ -3152,6 +3152,16 @@ Property list
 
     Has the same sub-properties as ``video-params``.
 
+``dolby-vision-fel-active``
+    Whether ``gpu-next`` submitted video from the Android dual MediaCodec
+    Dolby Vision Profile 7 path. This is reset when video output is reset.
+
+``dolby-vision-fel-info``
+    Available while ``dolby-vision-fel-active`` is true. Contains ``bl-decoder``
+    and ``el-decoder`` when known, and ``rendered-frames``, the number of
+    distinct frames reconstructed with the enhancement layer and submitted
+    since the last output reset.
+
 ``video-target-params``
     Same as ``video-params``, but with the target properties that VO outputs to.
 

@@ -83,12 +83,12 @@ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
     NULL
 };
 
-struct ra_hwdec *ra_hwdec_load_driver(struct ra_ctx *ra_ctx,
-                                      struct mp_log *log,
-                                      struct mpv_global *global,
-                                      struct mp_hwdec_devices *devs,
-                                      const struct ra_hwdec_driver *drv,
-                                      bool is_auto)
+static struct ra_hwdec *ra_hwdec_load_driver(struct ra_ctx *ra_ctx,
+                                             struct mp_log *log,
+                                             struct mpv_global *global,
+                                             struct mp_hwdec_devices *devs,
+                                             const struct ra_hwdec_driver *drv,
+                                             bool is_auto, enum mp_hwdec_role role)
 {
     struct ra_hwdec *hwdec = talloc(NULL, struct ra_hwdec);
     *hwdec = (struct ra_hwdec) {
@@ -98,6 +98,7 @@ struct ra_hwdec *ra_hwdec_load_driver(struct ra_ctx *ra_ctx,
         .ra_ctx = ra_ctx,
         .devs = devs,
         .probing = is_auto,
+        .role = role,
         .priv = talloc_zero_size(hwdec, drv->priv_size),
     };
     mp_verbose(log, "Loading hwdec driver '%s'\n", drv->name);
@@ -240,16 +241,18 @@ int ra_hwdec_validate_drivers_only_opt(struct mp_log *log,
 }
 
 static void load_add_hwdec(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *devs,
-                           const struct ra_hwdec_driver *drv, bool is_auto)
+                           const struct ra_hwdec_driver *drv, bool is_auto,
+                           enum mp_hwdec_role role)
 {
     // Don't load duplicate hwdecs
     for (int j = 0; j < ctx->num_hwdecs; j++) {
-        if (ctx->hwdecs[j]->driver == drv)
+        if (ctx->hwdecs[j]->driver == drv && ctx->hwdecs[j]->role == role)
             return;
     }
 
     struct ra_hwdec *hwdec =
-        ra_hwdec_load_driver(ctx->ra_ctx, ctx->log, ctx->global, devs, drv, is_auto);
+        ra_hwdec_load_driver(ctx->ra_ctx, ctx->log, ctx->global, devs, drv,
+                             is_auto, role);
     if (hwdec)
         MP_TARRAY_APPEND(NULL, ctx->hwdecs, ctx->num_hwdecs, hwdec);
 }
@@ -258,7 +261,7 @@ static void load_hwdecs_all(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *d
 {
     if (!ctx->loading_done) {
         for (int n = 0; ra_hwdec_drivers[n]; n++)
-            load_add_hwdec(ctx, devs, ra_hwdec_drivers[n], true);
+            load_add_hwdec(ctx, devs, ra_hwdec_drivers[n], true, HWDEC_ROLE_DEFAULT);
         ctx->loading_done = true;
     }
 }
@@ -294,7 +297,7 @@ void ra_hwdec_ctx_init(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *devs,
         for (int n = 0; ra_hwdec_drivers[n]; n++) {
             const struct ra_hwdec_driver *drv = ra_hwdec_drivers[n];
             if (strcmp(type, drv->name) == 0) {
-                load_add_hwdec(ctx, devs, drv, false);
+                load_add_hwdec(ctx, devs, drv, false, HWDEC_ROLE_DEFAULT);
                 break;
             }
         }
@@ -315,6 +318,15 @@ void ra_hwdec_ctx_load_fmt(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *de
                            struct hwdec_imgfmt_request *params)
 {
     int imgfmt = params->imgfmt;
+    if (params->role != HWDEC_ROLE_DEFAULT) {
+#if HAVE_ANDROID_MEDIA_NDK
+        if (imgfmt == IMGFMT_MEDIACODEC &&
+            (!ctx->loading_done || ra_hwdec_get(ctx, imgfmt)))
+            load_add_hwdec(ctx, devs, &ra_hwdec_aimagereader,
+                           params->probing, params->role);
+#endif
+        return;
+    }
     if (ctx->loading_done) {
         /*
          * If we previously marked interop loading as done (for reasons
@@ -345,17 +357,34 @@ void ra_hwdec_ctx_load_fmt(struct ra_hwdec_ctx *ctx, struct mp_hwdec_devices *de
             continue;
         }
 
-        load_add_hwdec(ctx, devs, drv, params->probing);
+        load_add_hwdec(ctx, devs, drv, params->probing, HWDEC_ROLE_DEFAULT);
     }
 }
 
 struct ra_hwdec *ra_hwdec_get(struct ra_hwdec_ctx *ctx, int imgfmt)
 {
     for (int n = 0; n < ctx->num_hwdecs; n++) {
-        if (ra_hwdec_test_format(ctx->hwdecs[n], imgfmt))
+        if (ctx->hwdecs[n]->role == HWDEC_ROLE_DEFAULT &&
+            ra_hwdec_test_format(ctx->hwdecs[n], imgfmt))
             return ctx->hwdecs[n];
     }
 
+    return NULL;
+}
+
+struct ra_hwdec *ra_hwdec_get_for_image(struct ra_hwdec_ctx *ctx,
+                                        const struct mp_image *image)
+{
+    if (!image->hw_device_ref)
+        return ra_hwdec_get(ctx, image->imgfmt);
+
+    for (int n = 0; n < ctx->num_hwdecs; n++) {
+        struct ra_hwdec *hwdec = ctx->hwdecs[n];
+        if (hwdec->av_device_ref &&
+            hwdec->av_device_ref->buffer == image->hw_device_ref->buffer &&
+            ra_hwdec_test_format(hwdec, image->imgfmt))
+            return hwdec;
+    }
     return NULL;
 }
 

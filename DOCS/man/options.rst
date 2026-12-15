@@ -4178,7 +4178,7 @@ Demuxer
     Force demuxer type. Use a '+' before the name to force it; this will skip
     some checks. Give the demuxer name as printed by ``--demuxer=help``.
 
-``--demuxer-dovi-profile7=<preserve|hdr10|p81>``
+``--demuxer-dovi-profile7=<preserve|hdr10|p81|auto|auto-hdr10>``
     Select how Dolby Vision Profile 7 is demuxed (default: ``preserve``).
 
     ``preserve``
@@ -4197,6 +4197,16 @@ Demuxer
         back to that HDR10 base layer. Other initialization errors are reported
         without trying another mode. Profile 7 sources that store the base and
         enhancement layers in separate tracks also use the HDR10 base track.
+
+    ``auto``
+        On Android, choose native Profile 7, Profile 8.1 or HDR10 according to
+        the decoder capabilities and stream layout. With automatic FEL enabled
+        and native Dolby Vision allowed, prefer the native Profile 7 route
+        when the decoder advertises it.
+
+    ``auto-hdr10``
+        Allow an automatic FEL attempt with HDR10 as the compatibility mode.
+        This is suitable when native Dolby Vision output is unavailable.
 
 ``--demuxer-lavf-analyzeduration=<value>``
     Maximum length in seconds to analyze the stream properties.
@@ -7474,6 +7484,31 @@ them.
     hardware-decoding fallback rules still apply.
 
     Android Vulkan while using the MediaCodec hardware decoder only.
+
+``--android-dovi-fel=<no|require|auto>``
+    Select dual hardware MediaCodec decoding and Vulkan FEL reconstruction for
+    Android Dolby Vision Profile 7. The default is ``no``.
+
+    ``require``
+        Require ``--demuxer-dovi-profile7=preserve``. Playback fails if either
+        MediaCodec decoder, 10-bit Vulkan import or FEL reconstruction fails.
+
+    ``auto``
+        For seekable Profile 7 input with an enhancement layer, try supported
+        native output, then Vulkan FEL with independent MediaCodec decoders.
+        The Vulkan attempt selects ``gpu-next`` for that track. If the best
+        available route fails, reopen once at the playback position and use
+        the configured demux compatibility policy. ``fdclose://`` inputs skip
+        the attempt because they cannot be reopened. Explicit ``p81`` and
+        ``hdr10`` demux choices take precedence.
+
+    Select ``--vo=gpu-next --gpu-api=vulkan --hwdec=mediacodec`` and
+    ``--android-dolby-vision-output=configured`` for FEL. Disable frame
+    interpolation, FRC, custom shaders and video filters, and use the default
+    chroma scaler. A conversion image LUT replaces Dolby Vision reconstruction
+    and is incompatible with FEL. Android 10 or newer is required to verify
+    hardware-accelerated decoder selection. MEL frames have no residual to
+    reconstruct.
 
 ``--android-dolby-vision-output=<configured|direct>``
     Select how Dolby Vision video tracks are sent to an Android rendering

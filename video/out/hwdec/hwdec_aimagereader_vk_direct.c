@@ -609,11 +609,23 @@ static int build_source_config(
         return -1;
     }
 
+    bool require_fel = p->mapper->owner->role != HWDEC_ROLE_DEFAULT;
+    if (require_fel) {
+        if (!aimagereader_vk_fel_format(p->mapper, &source->format_props,
+                                        desc, crop))
+            return -1;
+        // EL sampling needs the visible grid, independent of AHB padding.
+        if (crop->left || crop->top || (uint32_t)crop->right != desc->width ||
+            (uint32_t)crop->bottom != desc->height)
+            return AIMAGEREADER_VK_MAP_UNSUPPORTED;
+    }
     VkFormatFeatureFlags concrete_features = 0;
-    if (query_concrete_format(p, format_props, &concrete_features)) {
+    if (query_concrete_format(p, &source->format_props, &concrete_features)) {
         source->format_props.externalFormat = 0;
         source->format_props.formatFeatures = concrete_features;
     } else {
+        if (require_fel && source->format_props.format != VK_FORMAT_UNDEFINED)
+            return AIMAGEREADER_VK_MAP_UNSUPPORTED;
         source->format_props.format = VK_FORMAT_UNDEFINED;
     }
     VkFormatFeatureFlags selected_features =
@@ -627,7 +639,7 @@ static int build_source_config(
 
     aimagereader_vk_apply_data_space(&source->format_props, data_space);
     source->raw_dovi =
-        p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
+        require_fel || p->mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
     if (source->raw_dovi) {
         // Dolby Vision reshaping needs the original normalized Y/Cb/Cr code
         // values. RGB identity still lets the sampler reconstruct chroma, but
@@ -637,7 +649,7 @@ static int build_source_config(
         source->format_props.suggestedYcbcrRange =
             VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
     }
-    source->sample_depth =
+    source->sample_depth = require_fel ? 10 :
         source_sample_depth(p, desc, &source->format_props, data_space);
     source->chroma_filter =
         selected_features &

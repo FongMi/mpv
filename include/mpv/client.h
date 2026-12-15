@@ -1495,6 +1495,11 @@ typedef enum mpv_end_file_reason {
      * Since API version 1.18.
      */
     MPV_END_FILE_REASON_REDIRECT = 5,
+    /**
+     * Playback will restart the same playlist entry with a new decoding path.
+     * The end-file event is followed by a start-file event for the same entry.
+     */
+    MPV_END_FILE_REASON_RELOAD = 6,
 } mpv_end_file_reason;
 
 /// Since API version 1.108.

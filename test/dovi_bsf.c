@@ -10,19 +10,103 @@
 #define AVERROR_OPTION_NOT_FOUND (-1414549496)
 #define AVERROR_INVALIDDATA (-1094995529)
 #define AV_OPT_SEARCH_CHILDREN 1
+#define AV_OPT_SEARCH_FAKE_OBJ 2
 #define MP_WARN(ctx, ...) ((void)(ctx))
+#define MP_VERBOSE(ctx, ...) ((void)(ctx))
+#define HAVE_ANDROID 1
+
+enum {
+    MP_ANDROID_DOVI_P7 = 1 << 0,
+    MP_ANDROID_DOVI_P81 = 1 << 1,
+    MP_ANDROID_HEVC_MAIN10 = 1 << 2,
+    MP_ANDROID_FEL_MAIN10 = 1 << 3,
+};
+
+typedef struct AVClass { int unused; } AVClass;
+typedef struct AVCodec { const AVClass *priv_class; } AVCodec;
+typedef struct AVOption { int unused; } AVOption;
+
+static bool mock_fel_option = true;
+
+static const AVCodec *avcodec_find_decoder_by_name(const char *name)
+{
+    static const AVClass class = {0};
+    static const AVCodec codec = {.priv_class = &class};
+    assert(!strcmp(name, "hevc_mediacodec"));
+    return &codec;
+}
+
+static const AVOption *av_opt_find(void *object, const char *name,
+                                  const char *unit, int flags, int search_flags)
+{
+    static const AVOption option = {0};
+    assert(object && !strcmp(name, "dovi_fel_layer"));
+    assert(!unit && !flags && search_flags == AV_OPT_SEARCH_FAKE_OBJ);
+    return mock_fel_option ? &option : NULL;
+}
 
 typedef struct AVBitStreamFilter { int unused; } AVBitStreamFilter;
-typedef struct AVCodecParameters { int unused; } AVCodecParameters;
+typedef struct AVPacketSideData {
+    void *data;
+    size_t size;
+    int type;
+} AVPacketSideData;
+typedef struct AVDOVIDecoderConfigurationRecord {
+    unsigned dv_profile, bl_present_flag, el_present_flag, rpu_present_flag;
+} AVDOVIDecoderConfigurationRecord;
+typedef struct AVCodecParameters {
+    int width, height;
+    AVPacketSideData *coded_side_data;
+    int nb_coded_side_data;
+} AVCodecParameters;
+enum { AV_PKT_DATA_DOVI_CONF };
+
+static const AVPacketSideData *av_packet_side_data_get(
+    const AVPacketSideData *data, int count, int type)
+{
+    for (int i = 0; i < count; i++)
+        if (data[i].type == type)
+            return &data[i];
+    return NULL;
+}
 typedef struct AVBSFContext {
     AVCodecParameters *par_in;
     int time_base_in;
 } AVBSFContext;
 typedef struct AVPacket AVPacket;
-struct mp_codec_params { bool dv_el_present; };
-struct sh_stream { struct mp_codec_params *codec; };
+struct mp_codec_params {
+    bool dv_el_present;
+    bool dovi_p7_no_mediacodec_copy;
+    AVCodecParameters *lav_codecpar;
+    int disp_w, disp_h;
+    double fps;
+};
+struct sh_stream {
+    struct mp_codec_params *codec;
+    struct sh_stream *el;
+    bool try_android_dovi_fel;
+    bool prefer_android_dovi_p7;
+};
 struct demux_opts { int dovi_profile7_mode; };
-struct demuxer { struct demux_opts *opts; };
+struct demuxer {
+    struct demux_opts *opts;
+    int android_support;
+    bool seekable;
+    int dovi_fel_policy;
+    void *log;
+};
+
+static struct sh_stream *sh_stream_dependent_sibling(struct sh_stream *bl)
+{
+    return bl->el;
+}
+
+static int mp_jni_dovi_decoder_support(void *log, int width, int height, double fps)
+{
+    struct demuxer *demuxer = log;
+    assert(width == 3840 && height == 2160 && fps == 24);
+    return demuxer->android_support;
+}
 
 static const AVBitStreamFilter *av_bsf_get_by_name(const char *name);
 static int av_bsf_alloc(const AVBitStreamFilter *filter, AVBSFContext **out);
@@ -138,6 +222,110 @@ static int av_bsf_init(AVBSFContext *context)
     return failure(INIT);
 }
 
+static void check_fel_auto(void)
+{
+    const int p7 = MP_ANDROID_DOVI_P7;
+    const int p81 = MP_ANDROID_DOVI_P81;
+    const int main10 = MP_ANDROID_HEVC_MAIN10 | MP_ANDROID_FEL_MAIN10;
+    const int preserve = DEMUX_DOVI_PROFILE7_PRESERVE;
+    const int hdr10 = DEMUX_DOVI_PROFILE7_HDR10;
+    const int conversion = DEMUX_DOVI_PROFILE7_P81;
+    const int automatic = DEMUX_DOVI_PROFILE7_AUTO;
+    const int auto_hdr10 = DEMUX_DOVI_PROFILE7_AUTO_HDR10;
+    const int gpu = DEMUX_DOVI_FEL_TRY_GPU;
+    const int native = DEMUX_DOVI_FEL_TRY_NATIVE;
+    const int retry = DEMUX_DOVI_FEL_COMPATIBLE;
+    const int none = DEMUX_DOVI_FEL_NONE;
+    const struct {
+        int requested, supported, policy;
+        bool seekable, interleaved, separate;
+        int expected;
+        bool fel, native;
+    } cases[] = {
+        {automatic, MP_ANDROID_FEL_MAIN10, gpu, true, true, false, preserve, true, false},
+        {automatic, MP_ANDROID_HEVC_MAIN10, gpu, true, true, false, hdr10, false, false},
+        {automatic, p81 | main10, gpu,  true,  true,  false, preserve,   true,  false},
+        {automatic, p81 | main10, none, true,  true,  false, conversion, false, false},
+        {automatic, p81 | main10, gpu,  false, true,  false, conversion, false, false},
+        {automatic, p81,          gpu,  true,  true,  false, conversion, false, false},
+        {automatic, 0,            gpu,  true,  true,  false, hdr10,      false, false},
+        {automatic, 0,         native,  true,  true,  false, hdr10,      false, false},
+        {automatic, 0,            gpu, false,  true,  false, hdr10,      false, false},
+        {automatic, 0,           none,  true,  true,  false, preserve,   false, false},
+        {automatic, p7 | main10,  gpu,  true,  true,  false, preserve,   true,  false},
+        {automatic, p7 | main10,  none, true,  true,  false, preserve,   false, false},
+        {automatic, main10,       gpu,  true,  false, true,  preserve,   true,  false},
+        {automatic, main10,       gpu,  true,  false, false, hdr10,      false, false},
+        {automatic, main10,       none, true,  false, true,  hdr10,      false, false},
+        {preserve,  main10,       gpu,  true,  true,  false, preserve,   true,  false},
+        {preserve,  p7,           gpu,  true,  true,  false, preserve,   false, false},
+        {hdr10,     main10,       gpu,  true,  true,  false, hdr10,      false, false},
+        {conversion, main10,     gpu,  true,  true,  false, conversion, false, false},
+        {automatic, p7 | p81 | main10, native, true, true, false, preserve, true, true},
+        {automatic, p7 | p81, native, true, true, false, preserve, false, true},
+        {automatic, p7 | p81 | main10, retry, true, true, false, conversion, false, false},
+        {automatic, p7 | main10, retry, true, true, false, hdr10, false, false},
+        {automatic, p7, retry, true, true, false, hdr10, false, false},
+        {auto_hdr10, p7 | p81 | main10, gpu, true, true, false, preserve, true, false},
+        {auto_hdr10, p7 | p81 | main10, retry, true, true, false, hdr10, false, false},
+    };
+    for (int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct demux_opts opts = {.dovi_profile7_mode = cases[i].requested};
+        struct demuxer demux = {
+            .opts = &opts,
+            .android_support = cases[i].supported,
+            .seekable = cases[i].seekable,
+            .dovi_fel_policy = cases[i].policy,
+            .log = &demux,
+        };
+        struct mp_codec_params codec = {
+            .dv_el_present = cases[i].interleaved,
+            .disp_w = 3840,
+            .disp_h = 2160,
+            .fps = 24,
+        };
+        struct sh_stream el = {0};
+        struct sh_stream bl = {.codec = &codec, .el = cases[i].separate ? &el : NULL};
+        assert(mp_dovi_profile7_mode_for_stream(&demux, &bl, cases[i].interleaved,
+                                               NULL) == cases[i].expected);
+        assert(bl.try_android_dovi_fel == cases[i].fel);
+        assert(bl.prefer_android_dovi_p7 == cases[i].native);
+        assert(codec.dovi_p7_no_mediacodec_copy ==
+               (cases[i].policy != none && cases[i].requested != hdr10 &&
+                cases[i].requested != conversion));
+        checks++;
+    }
+}
+
+static void check_fel_auto_without_ffmpeg_support(void)
+{
+    struct demux_opts opts = {.dovi_profile7_mode = DEMUX_DOVI_PROFILE7_AUTO};
+    struct demuxer demuxer = {
+        .opts = &opts,
+        .android_support = MP_ANDROID_DOVI_P81 | MP_ANDROID_HEVC_MAIN10 | MP_ANDROID_FEL_MAIN10,
+        .seekable = true,
+        .dovi_fel_policy = DEMUX_DOVI_FEL_TRY_GPU,
+        .log = &demuxer,
+    };
+    struct mp_codec_params codec = {
+        .dv_el_present = true, .disp_w = 3840, .disp_h = 2160, .fps = 24,
+    };
+    struct sh_stream bl = {.codec = &codec};
+    mock_fel_option = false;
+    assert(mp_dovi_profile7_mode_for_stream(&demuxer, &bl, true, NULL) ==
+           DEMUX_DOVI_PROFILE7_P81);
+    assert(!bl.try_android_dovi_fel && codec.dovi_p7_no_mediacodec_copy);
+    checks++;
+
+    demuxer.android_support = MP_ANDROID_DOVI_P7 | MP_ANDROID_HEVC_MAIN10 | MP_ANDROID_FEL_MAIN10;
+    demuxer.dovi_fel_policy = DEMUX_DOVI_FEL_TRY_NATIVE;
+    assert(mp_dovi_profile7_mode_for_stream(&demuxer, &bl, true, NULL) ==
+           DEMUX_DOVI_PROFILE7_PRESERVE);
+    assert(!bl.try_android_dovi_fel && bl.prefer_android_dovi_p7);
+    checks++;
+    mock_fel_option = true;
+}
+
 static void check(int requested, bool auto_mode, bool hdr10, bool enhancement,
                   int expected_ret, int expected_mode,
                   int p81_attempts, int hdr10_attempts, int split_attempts)
@@ -167,6 +355,37 @@ static void check(int requested, bool auto_mode, bool hdr10, bool enhancement,
     assert(live_contexts == 0 && live_parameters == 0);
     memset(failures, 0, sizeof(failures));
     checks++;
+}
+
+static void check_separate_el_config(void)
+{
+    const AVDOVIDecoderConfigurationRecord original = {
+        .dv_profile = 7,
+        .bl_present_flag = 1,
+        .el_present_flag = 1,
+        .rpu_present_flag = 1,
+    };
+    AVDOVIDecoderConfigurationRecord decoder = original;
+    AVPacketSideData side_data = {
+        .data = &decoder,
+        .size = sizeof(decoder) - 1,
+        .type = AV_PKT_DATA_DOVI_CONF,
+    };
+    AVCodecParameters par = {
+        .coded_side_data = &side_data,
+        .nb_coded_side_data = 1,
+    };
+    struct mp_codec_params el = {.lav_codecpar = &par, .dv_el_present = true};
+
+    normalize_dovi_el_config(&el);
+    assert(decoder.bl_present_flag && el.dv_el_present);
+
+    side_data.size = sizeof(decoder);
+    normalize_dovi_el_config(&el);
+    assert(!decoder.bl_present_flag && !el.dv_el_present);
+    assert(decoder.el_present_flag && decoder.rpu_present_flag);
+    assert(original.bl_present_flag);
+    checks += 2;
 }
 
 int main(void)
@@ -231,6 +450,9 @@ int main(void)
     failures[DOVI_FILTER_SPLIT][INIT] = AVERROR_INVALIDDATA;
     check(DEMUX_DOVI_PROFILE7_PRESERVE, false, false, true,
           AVERROR_INVALIDDATA, 0, 0, 0, 1);
+    check_fel_auto();
+    check_fel_auto_without_ffmpeg_support();
+    check_separate_el_config();
     printf("Dolby Vision BSF initialization and mode selection: "
            "%d cases passed\n",
            checks);

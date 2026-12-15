@@ -2284,6 +2284,27 @@ static int demux_mkv_open_sub(demuxer_t *demuxer, mkv_track_t *track, int idx)
     return 0;
 }
 
+static void normalize_dovi_el_config(struct mp_codec_params *codec)
+{
+    AVCodecParameters *par = codec->lav_codecpar;
+    if (!par || !codec->dv_el_present)
+        return;
+
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+    if (!sd || sd->size < sizeof(AVDOVIDecoderConfigurationRecord))
+        return;
+
+    AVDOVIDecoderConfigurationRecord *cfg = (void *)sd->data;
+    if (cfg->dv_profile != 7 || !cfg->el_present_flag)
+        return;
+
+    // A uniquely paired EL has its own decoder configuration. Keep the
+    // Matroska record intact while clearing the spurious BL declaration.
+    cfg->bl_present_flag = 0;
+    codec->dv_el_present = false;
+}
+
 static void pair_dovi_tracks(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -2333,12 +2354,14 @@ static void pair_dovi_tracks(demuxer_t *demuxer)
     el_sh->dependent_track = true;
     enum demux_dovi_profile7_mode mode =
         mp_dovi_profile7_mode_for_stream(demuxer, bl_sh, false, NULL);
-    if (mode != DEMUX_DOVI_PROFILE7_PRESERVE) {
+    if (mode == DEMUX_DOVI_PROFILE7_PRESERVE) {
+        normalize_dovi_el_config(el_sh->codec);
+    } else {
         bl_sh->codec->source_dv_profile = el_sh->codec->dv_profile;
         bl_sh->codec->source_dv_level = el_sh->codec->dv_level;
         if (mode == DEMUX_DOVI_PROFILE7_P81 ||
             (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
-             demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_AUTO)) {
+             demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
             MP_INFO(demuxer, "Dolby Vision Profile 7: separate enhancement "
                              "track; using its HDR10 base track.\n");
             bl_sh->codec->dv_p7_hdr10_fallback = true;

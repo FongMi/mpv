@@ -45,11 +45,18 @@ struct mp_codec_params {
     struct { int transfer; } color;
     AVCodecParameters *lav_codecpar;
 };
-struct sh_stream { struct mp_codec_params *codec; };
+enum { ANDROID_DOVI_FEL_NO, ANDROID_DOVI_FEL_REQUIRE, ANDROID_DOVI_FEL_AUTO };
+struct sh_stream {
+    struct mp_codec_params *codec;
+    bool try_android_dovi_fel, prefer_android_dovi_p7;
+};
+struct demuxer { bool seekable; };
+struct playlist_entry { int64_t id; bool reloading; };
+struct playlist { struct playlist_entry *current; };
 struct m_obj_settings { char *name; };
 struct mp_vo_opts {
     int64_t WinID, android_osd_wid;
-    int android_dolby_vision_output;
+    int android_dolby_vision_output, android_dovi_fel;
     bool android_keep_video_frame;
     struct m_obj_settings *video_driver_list;
 };
@@ -64,7 +71,7 @@ struct MPOpts {
     int osd_duration;
     int osd_playing_msg_duration;
 };
-struct vo_extra { bool native_dovi_sink; };
+struct vo_extra { bool native_dovi_sink, android_dovi_fel; };
 struct vo { struct vo_extra extra; bool config_ok; };
 struct mp_pin { struct mp_pin *connection; };
 struct mp_filter { struct mp_pin *pins[1]; };
@@ -72,6 +79,7 @@ struct mp_output_chain { struct mp_filter *f; };
 struct mp_decoder_wrapper { int unused; };
 struct track {
     struct sh_stream *stream;
+    struct demuxer *demuxer;
     struct mp_decoder_wrapper *dec;
     bool attached_picture;
     bool selected;
@@ -94,7 +102,12 @@ struct MPContext {
     struct vo *video_out;
     struct vo_chain *vo_chain;
     struct ao_chain *ao_chain;
-    void *demuxer;
+    struct demuxer *demuxer;
+    struct playlist_entry *playing;
+    struct playlist *playlist;
+    int64_t android_dovi_fel_retry_entry;
+    double android_dovi_fel_retry_pts;
+    int shown_vframes;
     int stop_play, play_dir, video_status, audio_status;
     struct seek_params seek, current_seek;
     int num_next_frames, num_past_frames;
@@ -141,6 +154,11 @@ static bool wants_android_dolby_vision_direct_output(struct MPContext *ctx,
     return direct_wanted && track &&
            ctx->android_dolby_vision_direct_failed_track != track;
 }
+static bool track_requires_android_dovi_fel(struct MPContext *ctx, struct track *track)
+{
+    return track && track->stream && track->stream->try_android_dovi_fel;
+}
+
 static bool is_android_direct_output_active(struct MPContext *ctx)
 {
     return ctx->video_out && simulated_direct_active;
@@ -149,6 +167,11 @@ static bool is_android_direct_output_active(struct MPContext *ctx)
 static struct vo *init_video_out_by_name(void *global, struct vo_extra *extra,
                                         const char *name)
 {
+    if (strcmp(name, "gpu-next") == 0) {
+        assert(extra->android_dovi_fel && !extra->native_dovi_sink);
+        output.extra = *extra;
+        return &output;
+    }
     assert(strcmp(name, "mediacodec_embed") == 0);
     assert(extra->native_dovi_sink);
     dovi_output.extra = *extra;
@@ -837,6 +860,43 @@ static void test_dolby_vision_sink_after_fallback(void)
     dovi_output_init_failed = direct_wanted = simulated_direct_active = false;
 }
 
+static void test_dolby_vision_fel_output(void)
+{
+    struct mp_vo_opts vo_opts = {
+        .WinID = 10, .android_osd_wid = 20, .android_dovi_fel = ANDROID_DOVI_FEL_AUTO,
+    };
+    struct MPOpts opts = {.vo = &vo_opts};
+    struct sh_stream stream = {.try_android_dovi_fel = true};
+    struct demuxer demuxer = {.seekable = true};
+    struct track track = {.stream = &stream, .demuxer = &demuxer};
+    struct playlist_entry entry = {.id = 42};
+    struct playlist playlist = {.current = &entry};
+    struct MPContext ctx = {
+        .opts = &opts, .playing = &entry, .playlist = &playlist, .demuxer = &demuxer,
+    };
+    struct vo_extra extra = {0};
+    ctx.video_out = init_video_out_for_track(&ctx, &track, &extra);
+    assert(ctx.video_out == &output && output.extra.android_dovi_fel);
+    assert(!android_video_output_changed(&ctx, &track));
+    stream.try_android_dovi_fel = false;
+    assert(android_video_output_changed(&ctx, &track));
+    output.extra.android_dovi_fel = false;
+
+    // Native-only playback can reopen the item after direct output fails.
+    stream.prefer_android_dovi_p7 = true;
+    direct_wanted = dovi_output_init_failed = true;
+    extra = (struct vo_extra){0};
+    assert(!init_video_out_for_track(&ctx, &track, &extra));
+    assert(ctx.stop_play == PT_CURRENT_ENTRY && entry.reloading);
+    assert(ctx.android_dovi_fel_retry_entry == entry.id);
+    assert(ctx.android_dovi_fel_retry_pts == MP_NOPTS_VALUE);
+    struct track audio = {0};
+    ctx.current_track[0][STREAM_AUDIO] = &audio;
+    test_prepare_outputs(&ctx);
+    assert(!ctx.ao_chain);
+    direct_wanted = dovi_output_init_failed = false;
+}
+
 static void test_output_policy_keeps_frame_without_video_track(void)
 {
     struct mp_vo_opts vo_opts = {
@@ -1008,6 +1068,7 @@ int main(void)
     test_dolby_vision_policy_changes_on_embed();
     test_embed_track_switch_waits_for_osd_surface();
     test_dolby_vision_sink_after_fallback();
+    test_dolby_vision_fel_output();
     test_output_policy_keeps_frame_without_video_track();
     test_hdr_output_policy();
     puts("Android OSD routing, Surface detach/restore and output policy contracts passed");

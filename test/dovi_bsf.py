@@ -11,12 +11,16 @@ from vo_android_frame import function
 def generate(root, output):
     source = (root / "demux/dovi_split.c").read_text(encoding="utf-8")
     header = (root / "demux/demux.h").read_text(encoding="utf-8")
-    code = re.search(r"enum demux_dovi_profile7_mode \{.*?\n\};",
-                     header, re.S)[0] + "\n"
+    code = ""
+    for declaration in ("enum demux_dovi_profile7_mode", "enum demux_dovi_fel_policy"):
+        code += re.search(declaration + r" \{.*?\n\};", header, re.S)[0] + "\n"
     for declaration in ("enum dovi_filter_mode", "struct mp_dovi_split"):
         code += re.search(declaration + r" \{.*?\n\};", source, re.S)[0] + "\n"
-    for name in ("init_bsf", "init_profile7_bsf"):
+    for name in ("init_bsf", "init_profile7_bsf", "mediacodec_has_dovi_fel",
+                 "mp_dovi_profile7_mode_for_stream"):
         code += function(source, name)
+    mkv = (root / "demux/demux_mkv.c").read_text(encoding="utf-8")
+    code += function(mkv, "normalize_dovi_el_config")
     output.write_text(code, encoding="utf-8")
 
 

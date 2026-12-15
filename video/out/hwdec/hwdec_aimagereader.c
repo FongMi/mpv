@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -58,6 +59,7 @@ struct priv_owner {
     mp_mutex image_lock;
     mp_cond image_cond;
     bool image_available;
+    int64_t last_render_timestamp_ns;
 
 #if HAVE_VULKAN
     mp_mutex vk_lock;
@@ -76,6 +78,8 @@ struct priv_owner {
     media_status_t (*AImageReader_acquireLatestImage)(
         AImageReader *, AImage **);
     media_status_t (*AImageReader_acquireLatestImageAsync)(
+        AImageReader *, AImage **, int *);
+    media_status_t (*AImageReader_acquireNextImageAsync)(
         AImageReader *, AImage **, int *);
     void (*AImageReader_delete)(AImageReader *);
     media_status_t (*AImage_getHardwareBuffer)(
@@ -311,6 +315,7 @@ static const struct {
     LIB_FUNCTION(AImageReader_setBufferRemovedListener),
     LIB_FUNCTION(AImageReader_acquireLatestImage),
     LIB_FUNCTION(AImageReader_acquireLatestImageAsync),
+    LIB_FUNCTION(AImageReader_acquireNextImageAsync),
     LIB_FUNCTION(AImageReader_delete),
     LIB_FUNCTION(AImage_getHardwareBuffer),
     LIB_FUNCTION(AImage_getCropRect),
@@ -408,6 +413,9 @@ static int init(struct ra_hwdec *hw)
 
     if (!use_gl && !use_vulkan)
         return -1;
+    if (hw->role != HWDEC_ROLE_DEFAULT &&
+        (!use_vulkan || strcmp(hw->ra_ctx->vo->driver->name, "gpu-next") != 0))
+        return -1;
 
     if (use_gl) {
         if (!eglGetCurrentContext())
@@ -447,12 +455,26 @@ static int init(struct ra_hwdec *hw)
     // Vulkan can retain 3 AImages in its direct or conversion slots; OpenGL
     // retains 1. acquireLatestImage needs 2 free slots to discard older images.
     const int max_images = use_vulkan ? 5 : 3;
-    // dummy dimensions, AImageReader only transports hardware buffers
-    media_status_t ret = p->AImageReader_newWithUsage(16, 16,
-        AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-        max_images, &p->reader);
+    // Dummy dimensions: MediaCodec sets the actual buffer size.
+    media_status_t (*new_with_dataspace)(int32_t, int32_t, uint64_t, int32_t,
+                                        uint32_t, int32_t, AImageReader **) = NULL;
+    if (hw->role != HWDEC_ROLE_DEFAULT)
+        new_with_dataspace =
+            resolve_lib_symbol(p, "AImageReader_newWithDataSpace");
+
+    media_status_t ret;
+    if (new_with_dataspace) {
+        // A PRIVATE consumer may keep an opaque allocation even when the
+        // MediaCodec output format advertises P010.
+        ret = new_with_dataspace(16, 16, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+            max_images, AHARDWAREBUFFER_FORMAT_YCbCr_P010, ADATASPACE_UNKNOWN,
+            &p->reader);
+    } else {
+        ret = p->AImageReader_newWithUsage(16, 16, AIMAGE_FORMAT_PRIVATE,
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, max_images, &p->reader);
+    }
     if (ret != AMEDIA_OK) {
-        MP_ERR(hw, "newWithUsage failed: %d\n", ret);
+        MP_ERR(hw, "AImageReader creation failed: %d\n", ret);
         return -1;
     }
     mp_assert(p->reader);
@@ -526,6 +548,7 @@ static int init(struct ra_hwdec *hw)
 
     p->hwctx = (struct mp_hwdec_ctx) {
         .driver_name = hw->driver->name,
+        .role = hw->role,
         .supports_gpu_dovi_mapping = use_vulkan || p->has_gl_yuv_target,
         .av_device_ref = create_mediacodec_device_ref(p->java_surface),
         .hw_imgfmt = IMGFMT_MEDIACODEC,
@@ -536,7 +559,13 @@ static int init(struct ra_hwdec *hw)
         return -1;
     }
 
+    hw->av_device_ref = p->hwctx.av_device_ref;
     hwdec_devices_add(hw->devs, &p->hwctx);
+    if (hw->role != HWDEC_ROLE_DEFAULT) {
+        MP_VERBOSE(hw, "Profile 7 FEL layer=%s endpoint=%p Surface=%p\n",
+                   hw->role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL",
+                   (void *)hw->av_device_ref->buffer, p->java_surface);
+    }
 
     return 0;
 }
@@ -559,6 +588,8 @@ static void uninit(struct ra_hwdec *hw)
     }
 
     if (p->reader) {
+        // AImageReader_delete unregisters and joins its callback looper.
+        // Keep the callback context and locks alive until it returns.
         p->AImageReader_delete(p->reader);
         p->reader = NULL;
     }
@@ -821,10 +852,9 @@ static void delete_image(struct priv_owner *o, AImage *image, int fence_fd)
         o->AImage_delete(image);
 }
 
-static media_status_t acquire_latest_image(struct ra_hwdec_mapper *mapper,
-                                           AImage **image,
-                                           int *acquire_fence,
-                                           int64_t expected_timestamp_ns)
+static media_status_t acquire_image(struct ra_hwdec_mapper *mapper,
+                                    AImage **image, int *acquire_fence,
+                                    int64_t expected_timestamp_ns)
 {
     struct priv *p = mapper->priv;
     struct priv_owner *o = mapper->owner->priv;
@@ -836,7 +866,10 @@ static media_status_t acquire_latest_image(struct ra_hwdec_mapper *mapper,
 
         media_status_t ret;
 #if HAVE_VULKAN
-        if (p->backend == MAPPER_BACKEND_VULKAN) {
+        if (mapper->owner->role != HWDEC_ROLE_DEFAULT) {
+            ret = o->AImageReader_acquireNextImageAsync(
+                o->reader, image, acquire_fence);
+        } else if (p->backend == MAPPER_BACKEND_VULKAN) {
             ret = o->AImageReader_acquireLatestImageAsync(
                 o->reader, image, acquire_fence);
         } else
@@ -866,6 +899,10 @@ static media_status_t acquire_latest_image(struct ra_hwdec_mapper *mapper,
                 delete_image(o, *image, *acquire_fence);
                 *image = NULL;
                 *acquire_fence = -1;
+                if (mp_time_ns() >= deadline) {
+                    p->stats.acquire_timeouts++;
+                    return AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+                }
                 continue;
             }
 
@@ -903,12 +940,34 @@ static bool needs_dst_params_probe(struct ra *ra)
     return !ra_is_gl(ra);
 }
 
+static int render_fel_output(struct priv_owner *owner,
+                             AVMediaCodecBuffer *buffer, int64_t *timestamp_ns)
+{
+    // The Surface timestamp identifies a render request, even when a seek
+    // returns to the same media PTS. MediaCodec separately checks its flush
+    // serial when claiming the decoder output buffer.
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
+    int64_t time = MP_TIME_S_TO_NS((int64_t)now.tv_sec) + now.tv_nsec;
+    time -= time % 1000;
+    time = MPMAX(time, owner->last_render_timestamp_ns + 1000);
+    owner->last_render_timestamp_ns = time;
+    *timestamp_ns = time;
+    int ret = av_mediacodec_render_buffer_at_time(buffer, time);
+    return ret < 0 ? ret : 1;
+}
+
 static int mapper_map(struct ra_hwdec_mapper *mapper)
 {
     struct priv *p = mapper->priv;
     struct priv_owner *o = mapper->owner->priv;
 
     if (mapper->src->imgfmt != IMGFMT_MEDIACODEC)
+        return -1;
+    bool require_fel = mapper->owner->role != HWDEC_ROLE_DEFAULT;
+    if (require_fel && (!mapper->src->hw_device_ref ||
+        mapper->src->hw_device_ref->buffer != o->hwctx.av_device_ref->buffer))
         return -1;
 #if HAVE_VULKAN
     if (p->backend == MAPPER_BACKEND_VULKAN &&
@@ -943,7 +1002,9 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     if (p->pending_frame) {
         expected_timestamp_ns = p->pending_timestamp_ns;
     } else {
-        int release_status = av_mediacodec_release_buffer_status(buffer, 1);
+        int release_status = require_fel
+            ? render_fel_output(o, buffer, &expected_timestamp_ns)
+            : av_mediacodec_release_buffer_status(buffer, 1);
         if (release_status < 0) {
             MP_ERR(mapper, "Failed rendering MediaCodec output buffer\n");
             return -1;
@@ -956,27 +1017,38 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
         }
         p->stats.render_requests++;
 
-        mp_image_setrefp(&p->pending_frame, mapper->src);
-        p->pending_timestamp_ns = expected_timestamp_ns;
+        if (!require_fel) {
+            mp_image_setrefp(&p->pending_frame, mapper->src);
+            p->pending_timestamp_ns = expected_timestamp_ns;
+        }
     }
 
     AImage *image = NULL;
     int acquire_fence = -1;
     media_status_t ret =
-        acquire_latest_image(mapper, &image, &acquire_fence,
-                             expected_timestamp_ns);
-    if (ret == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+        acquire_image(mapper, &image, &acquire_fence, expected_timestamp_ns);
+    if (ret == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE && !require_fel) {
         MP_VERBOSE(mapper, "Waiting for frame timed out\n");
         return RA_HWDEC_MAP_RETRY;
     }
     mp_image_unrefp(&p->pending_frame);
     if (ret != AMEDIA_OK) {
         p->stats.acquire_errors++;
-        MP_ERR(mapper, "acquireLatestImage failed: %d\n", ret);
+        MP_ERR(mapper, "Could not acquire AImage for timestamp %" PRId64 ": %d\n",
+               expected_timestamp_ns, ret);
         return -1;
     }
     mp_assert(image);
     p->stats.acquired_images++;
+    if (require_fel && (p->stats.acquired_images - 1) % 128 == 0) {
+        MP_VERBOSE(mapper, "Profile 7 FEL layer=%s endpoint=%p "
+                           "pts_us=%" PRId64 " timestamp_ns=%" PRId64
+                           " released=%" PRIu64 " acquired=%" PRIu64 "\n",
+                   mapper->owner->role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL",
+                   (void *)mapper->src->hw_device_ref->buffer,
+                   presentation_time_us, expected_timestamp_ns,
+                   p->stats.render_requests, p->stats.acquired_images);
+    }
 
     bool vulkan_mapping = false;
 #if HAVE_VULKAN
