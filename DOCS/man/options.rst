@@ -4228,6 +4228,13 @@ Demuxer
 
     This is default in order to reduce latency when opening HTTP streams.
 
+``--demuxer-lavf-hls-hint=<yes|no>``
+    Supply the HLS MIME type only when the input starts with an extended M3U
+    header (default: no). Use this for playlists with a non-standard URL and
+    missing or incorrect MIME type. Unlike ``--demuxer-lavf-format=hls``, this
+    still requires libavformat to recognize the playlist contents. Ignored when
+    ``--demuxer-lavf-allow-mimetype=no``.
+
 ``--demuxer-lavf-format=<name>``
     Force a specific libavformat demuxer.
 
