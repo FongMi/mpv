@@ -82,6 +82,7 @@ struct demux_lavf_opts {
     float analyzeduration;
     int64_t buffersize;
     bool allow_mimetype;
+    bool hls_hint;
     char *format;
     char **avopts;
     bool hacks;
@@ -103,6 +104,7 @@ const struct m_sub_options demux_lavf_conf = {
         {"demuxer-lavf-buffersize", OPT_BYTE_SIZE(buffersize),
          M_RANGE(1, 10 * 1024 * 1024), OPTDEF_INT64(BIO_BUFFER_SIZE)},
         {"demuxer-lavf-allow-mimetype", OPT_BOOL(allow_mimetype)},
+        {"demuxer-lavf-hls-hint", OPT_BOOL(hls_hint)},
         {"demuxer-lavf-probescore", OPT_INT(probescore),
          M_RANGE(1, AVPROBE_SCORE_MAX)},
         {"demuxer-lavf-hacks", OPT_BOOL(hacks)},
@@ -556,6 +558,14 @@ static int lavf_check_file(demuxer_t *demuxer, enum demux_check check)
             if (nsize <= avpd.buf_size)
                 final_probe = true;
             avpd.buf_size = nsize;
+
+            // Preserve the original MIME type for non-playlist streams.
+            if (lavfdopts->hls_hint && lavfdopts->allow_mimetype) {
+                bstr data = {avpd.buf, avpd.buf_size};
+                bstr_eatstart0(&data, "\xEF\xBB\xBF");
+                if (bstr_startswith0(bstr_lstrip(data), "#EXTM3U"))
+                    avpd.mime_type = "application/vnd.apple.mpegurl";
+            }
 
             priv->avif = av_probe_input_format2(&avpd, avpd.buf_size > 0, &score);
         }
