@@ -37,6 +37,8 @@ struct mpv_handle *mp_new_client(struct mp_client_api *clients, const char *name
 struct mpv_handle *mp_new_weak_client(struct mp_client_api *clients, const char *name);
 struct mp_log *mp_client_get_log(struct mpv_handle *ctx);
 struct mpv_global *mp_client_get_global(struct mpv_handle *ctx);
+int mp_cenc_key_request(struct mpv_global *global, const char *request,
+                        const uint8_t kid[16], uint8_t key[16]);
 
 void mp_client_broadcast_event_external(struct mp_client_api *api, int event,
                                         void *data);

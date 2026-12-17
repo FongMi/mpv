@@ -49,6 +49,7 @@
 #include "misc/charset_conv.h"
 #include "misc/thread_tools.h"
 #include "mpv/client.h"
+#include "player/client.h"
 
 #include "stream/stream.h"
 #include "stream/stream_curl.h"
@@ -84,6 +85,9 @@ struct demux_lavf_opts {
     int64_t buffersize;
     bool allow_mimetype;
     bool hls_hint;
+#if defined(AVFORMAT_CENC_KEY_CALLBACK)
+    char *cenc_key_request;
+#endif
     char *format;
     char **avopts;
     bool hacks;
@@ -106,6 +110,9 @@ const struct m_sub_options demux_lavf_conf = {
          M_RANGE(1, 10 * 1024 * 1024), OPTDEF_INT64(BIO_BUFFER_SIZE)},
         {"demuxer-lavf-allow-mimetype", OPT_BOOL(allow_mimetype)},
         {"demuxer-lavf-hls-hint", OPT_BOOL(hls_hint)},
+#if defined(AVFORMAT_CENC_KEY_CALLBACK)
+        {"demuxer-lavf-cenc-key-request", OPT_STRING(cenc_key_request)},
+#endif
         {"demuxer-lavf-probescore", OPT_INT(probescore),
          M_RANGE(1, AVPROBE_SCORE_MAX)},
         {"demuxer-lavf-hacks", OPT_BOOL(hacks)},
@@ -289,6 +296,7 @@ typedef struct lavf_priv {
     bool any_ts_fixed;
 
     int retry_counter;
+    bool cenc_key_failed;
     bool stream_size_known;
 
     struct demux_packet *pending_pkt;
@@ -1568,6 +1576,24 @@ static void detect_dovi_split_streams(demuxer_t *demuxer)
     }
 }
 
+#if defined(AVFORMAT_CENC_KEY_CALLBACK)
+static int request_cenc_key(void *opaque, const uint8_t kid[16], uint8_t key[16])
+{
+    struct demuxer *demuxer = opaque;
+    lavf_priv_t *priv = demuxer->priv;
+    if (demux_read_interrupted(demuxer))
+        return AVERROR_EXIT;
+    int r = mp_cenc_key_request(demuxer->global, priv->opts->cenc_key_request, kid, key);
+    if (demux_read_interrupted(demuxer))
+        return AVERROR_EXIT;
+    if (r < 0) {
+        priv->cenc_key_failed = true;
+        return AVERROR(EACCES);
+    }
+    return 0;
+}
+#endif
+
 static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
 {
     AVFormatContext *avfc = NULL;
@@ -1593,6 +1619,11 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
     avfc = avformat_alloc_context();
     if (!avfc)
         goto fail;
+
+#if defined(AVFORMAT_CENC_KEY_CALLBACK)
+    if (lavfdopts->cenc_key_request && lavfdopts->cenc_key_request[0])
+        avformat_set_cenc_key_callback(avfc, request_cenc_key, demuxer);
+#endif
 
     if (demuxer->opts->index_mode != 1)
         avfc->flags |= AVFMT_FLAG_IGNIDX;
@@ -1765,6 +1796,9 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
                    " bytes.\n", stream_tell(priv->stream));
     }
 
+    if (priv->cenc_key_failed)
+        goto fail;
+
     for (int i = 0; i < avfc->nb_chapters; i++) {
         AVChapter *c = avfc->chapters[i];
         t = av_dict_get(c->metadata, "title", NULL, 0);
@@ -1927,7 +1961,7 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
             MP_VERBOSE(demux, "read interrupted: %s.\n", av_err2str(r));
             return false;
         }
-        if (priv->stream && priv->stream->read_error) {
+        if (priv->cenc_key_failed || (priv->stream && priv->stream->read_error)) {
             demux_set_error(demux, MPV_ERROR_LOADING_FAILED);
             return false;
         }
