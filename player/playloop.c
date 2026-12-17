@@ -821,6 +821,9 @@ static void handle_update_cache(struct MPContext *mpctx)
         force_update = true;
     }
 
+    mp_pause_file_prefetch(mpctx, !s.eof && (mpctx->paused_for_cache ||
+                                           s.ts_info.duration < opts->cache_pause_wait));
+
     if (s.eof && !busy)
         prefetch_next(mpctx);
 
