@@ -1820,6 +1820,23 @@ MPV_EXPORT int mpv_set_audio_pcm_callback(mpv_handle *ctx,
                                          mpv_audio_pcm_callback callback,
                                          void *context);
 
+#define MPV_CENC_KEY_CALLBACK 1
+
+typedef int (*mpv_cenc_key_callback)(void *context, const char *request,
+                                    const uint8_t kid[16], uint8_t key[16]);
+
+/**
+ * Register the CENC key resolver for this player before initialization.
+ * For files with demuxer-lavf-cenc-key-request set, the demuxer calls the
+ * resolver on its own thread without holding the client API lock. Supply a
+ * 16-byte key and return 0, or return a negative error. The callback must
+ * not call libmpv. The callback and context must stay valid until the
+ * entire player has been destroyed.
+ */
+MPV_EXPORT int mpv_set_cenc_key_callback(mpv_handle *ctx,
+                                        mpv_cenc_key_callback callback,
+                                        void *context);
+
 /**
  * Block until all asynchronous requests are done. This affects functions like
  * mpv_command_async(), which return immediately and return their result as

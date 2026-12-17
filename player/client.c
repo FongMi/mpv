@@ -77,6 +77,8 @@ struct mp_client_api {
     uint64_t clients_list_change_ts;
     int64_t id_alloc;
 
+    mpv_cenc_key_callback cenc_key_callback;
+    void *cenc_key_context;
     struct mp_custom_protocol *custom_protocols;
     int num_custom_protocols;
 
@@ -347,6 +349,32 @@ struct mp_log *mp_client_get_log(struct mpv_handle *ctx)
 struct mpv_global *mp_client_get_global(struct mpv_handle *ctx)
 {
     return ctx->mpctx->global;
+}
+
+int mpv_set_cenc_key_callback(mpv_handle *ctx,
+                             mpv_cenc_key_callback callback, void *context)
+{
+    struct mp_client_api *clients = ctx->clients;
+    mp_mutex_lock(&clients->lock);
+    int result = MPV_ERROR_INVALID_PARAMETER;
+    if (callback && !clients->cenc_key_callback && !ctx->mpctx->initialized) {
+        clients->cenc_key_callback = callback;
+        clients->cenc_key_context = context;
+        result = 0;
+    }
+    mp_mutex_unlock(&clients->lock);
+    return result;
+}
+
+int mp_cenc_key_request(struct mpv_global *global, const char *request,
+                       const uint8_t kid[16], uint8_t key[16])
+{
+    struct mp_client_api *clients = global->client_api;
+    mp_mutex_lock(&clients->lock);
+    mpv_cenc_key_callback callback = clients->cenc_key_callback;
+    void *context = clients->cenc_key_context;
+    mp_mutex_unlock(&clients->lock);
+    return callback ? callback(context, request, kid, key) : MPV_ERROR_UNSUPPORTED;
 }
 
 static void wakeup_client(struct mpv_handle *ctx)
