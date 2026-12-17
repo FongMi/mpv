@@ -33,6 +33,7 @@
 #include "osdep/timer.h"
 
 #include "client.h"
+#include "common/global.h"
 #include "common/msg.h"
 #include "common/msg_control.h"
 #include "options/path.h"
@@ -208,6 +209,7 @@ static void uninit_demuxer(struct MPContext *mpctx)
     if (mpctx->demuxer)
         MP_TARRAY_APPEND(NULL, demuxers, num_demuxers, mpctx->demuxer);
     mpctx->demuxer = NULL;
+    mpctx->demuxer_snapshot = NULL;
 
     for (int i = 0; i < mpctx->num_tracks; i++) {
         struct track *track = mpctx->tracks[i];
@@ -1316,24 +1318,57 @@ static void load_per_file_options(m_config_t *conf,
     }
 }
 
+static double file_prefetch_end(struct demuxer *demux, struct MPOpts *opts,
+                                double start, double trim)
+{
+    double end = demux->start_time + demux->duration;
+    if (trim < demux->duration)
+        end -= trim;
+    if (opts->play_end.type == REL_TIME_ABSOLUTE) {
+        double stop = opts->play_end.pos;
+        if (opts->rebase_start_time)
+            stop += demux->start_time;
+        end = MPMIN(end, stop);
+    }
+    return MPMIN(end, start + 10);
+}
+
+static void apply_file_prefetch_range(struct MPContext *mpctx)
+{
+    struct demuxer *demux = mpctx->open_res_demuxer;
+    struct MPOpts *opts = mpctx->open_prefetch_config->optstruct;
+    double start = mpctx->open_prefetch_start;
+    double pts = opts->rebase_start_time || start == 0
+        ? demux->start_time + start : start;
+    double end = file_prefetch_end(demux, opts, pts, mpctx->open_prefetch_trim);
+    double seek_pts = MPMAX(demux->start_time, pts - opts->hr_seek_demuxer_offset);
+    demux_set_bounded_prefetch_range(demux, pts, seek_pts,
+                                     pts < end ? end : MP_NOPTS_VALUE);
+}
+
 static MP_THREAD_VOID open_demux_thread(void *ctx)
 {
     struct MPContext *mpctx = ctx;
 
     mp_thread_set_name("opener");
 
+    bool explicit_prefetch = mpctx->open_prefetch_global != NULL;
     struct demuxer_params p = {
         .force_format = mpctx->open_format,
         .stream_flags = mpctx->open_url_flags,
         .stream_record = true,
         .is_top_level = true,
         .dovi_fel_policy = mpctx->open_dovi_fel_policy,
-        .allow_playlist_create = mpctx->playlist->num_entries <= 1 &&
+        .disable_timeline = explicit_prefetch,
+        .progressive_prefetch = explicit_prefetch,
+        .allow_playlist_create = !explicit_prefetch &&
+                                 mpctx->playlist->num_entries <= 1 &&
                                  !mpctx->playlist->playlist_dir,
     };
-    struct demuxer *demux =
-        demux_open_url(mpctx->open_url, &p, mpctx->open_cancel, mpctx->global);
-    mpctx->open_res_demuxer = demux;
+    struct mpv_global *global = explicit_prefetch ? mpctx->open_prefetch_global
+                                                 : mpctx->global;
+    struct demuxer *demux = demux_open_url(mpctx->open_url, &p,
+                                          mpctx->open_cancel, global);
 
     if (demux) {
         MP_VERBOSE(mpctx, "Opening done: %s\n", mpctx->open_url);
@@ -1345,9 +1380,18 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
                 demuxer_select_track(demux, sh, MP_NOPTS_VALUE, true);
             }
 
-            demux_set_wakeup_cb(demux, wakeup_demux, mpctx);
-            demux_start_thread(demux);
-            demux_start_prefetch(demux);
+            if (explicit_prefetch &&
+                (!demux->seekable || demux->partially_seekable || demux->duration <= 0 ||
+                 demux->live_state == DEMUX_LIVE_YES || demux->matroska_data.num_ordered_chapters))
+            {
+                demux_cancel_and_free(demux);
+                demux = NULL;
+            } else {
+                demux_set_wakeup_cb(demux, wakeup_demux, mpctx);
+                demux_start_thread(demux);
+                if (!explicit_prefetch)
+                    demux_start_prefetch(demux);
+            }
         }
     } else {
         MP_VERBOSE(mpctx, "Opening failed or was aborted: %s\n", mpctx->open_url);
@@ -1359,6 +1403,7 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
         }
     }
 
+    mpctx->open_res_demuxer = demux;
     atomic_store(&mpctx->open_done, true);
     mp_wakeup_core(mpctx);
     MP_THREAD_RETURN();
@@ -1380,16 +1425,34 @@ static void cancel_open(struct MPContext *mpctx)
     TA_FREEP(&mpctx->open_cancel);
     TA_FREEP(&mpctx->open_url);
     TA_FREEP(&mpctx->open_format);
+    TA_FREEP(&mpctx->open_prefetch_global);
+    mpctx->open_prefetch_config = NULL;
+    mpctx->open_prefetch_id = 0;
+    mpctx->open_prefetch_entry = 0;
 
     atomic_store(&mpctx->open_done, false);
 }
 
+void mp_process_file_prefetch(struct MPContext *mpctx)
+{
+    if (!mpctx->open_prefetch_id || !atomic_load(&mpctx->open_done))
+        return;
+
+    if (!mpctx->open_res_demuxer) {
+        mpctx->file_prefetch_failed_id = mpctx->open_prefetch_id;
+        cancel_open(mpctx);
+        mp_notify_property(mpctx, "file-prefetch-failed-id");
+    } else if (mpctx->open_prefetch_range_pending && !mpctx->open_prefetch_entry) {
+        mpctx->open_prefetch_range_pending = false;
+        if (!mpctx->open_res_demuxer->fully_read)
+            apply_file_prefetch_range(mpctx);
+    }
+}
+
 // Setup all the field to open this url, and make sure a thread is running.
-static void start_open(struct MPContext *mpctx, char *url, int url_flags,
+static void start_open(struct MPContext *mpctx, const char *url, int url_flags,
                        bool for_prefetch, enum demux_dovi_fel_policy dovi_fel_policy)
 {
-    cancel_open(mpctx);
-
     mp_assert(!mpctx->open_active);
     mp_assert(!mpctx->open_cancel);
     mp_assert(!mpctx->open_res_demuxer);
@@ -1397,7 +1460,9 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags,
 
     mpctx->open_cancel = mp_cancel_new(NULL);
     mpctx->open_url = talloc_strdup(NULL, url);
-    mpctx->open_format = talloc_strdup(NULL, mpctx->opts->demuxer_name);
+    struct MPOpts *opts = mpctx->open_prefetch_config
+        ? mpctx->open_prefetch_config->optstruct : mpctx->opts;
+    mpctx->open_format = talloc_strdup(NULL, opts->demuxer_name);
     mpctx->open_url_flags = url_flags;
     mpctx->open_for_prefetch = for_prefetch && mpctx->opts->demuxer_thread;
     mpctx->open_dovi_fel_policy = dovi_fel_policy;
@@ -1425,12 +1490,148 @@ static enum demux_dovi_fel_policy dovi_fel_open_policy(struct MPContext *mpctx,
         ? DEMUX_DOVI_FEL_TRY_NATIVE : DEMUX_DOVI_FEL_TRY_GPU;
 }
 
+bool mp_prefetch_file(struct MPContext *mpctx, int64_t id, const char *url,
+                      char **options, double trim)
+{
+    bstr path = bstr0(url);
+    if (id <= 0 || !isfinite(trim) || trim < 0 ||
+        !mpctx->playback_initialized || mpctx->stop_play ||
+        !mpctx->opts->demuxer_thread || mpctx->play_dir < 0 ||
+        (mpctx->open_active && !mpctx->open_prefetch_id) ||
+        !(bstr_startswith0(path, "http://") || bstr_startswith0(path, "https://")))
+        return false;
+
+    struct mpv_global *global = talloc_ptrtype(NULL, global);
+    *global = *mpctx->global;
+    struct m_config *config = m_config_new_file_snapshot(global, mpctx->mconfig,
+                                                          &mp_opt_root);
+    global->config = config->shadow;
+    for (int n = 0; options && options[n]; n += 2) {
+        if (m_config_set_option_cli(config, bstr0(options[n]), bstr0(options[n + 1]),
+                                    M_SETOPT_SNAPSHOT) < 0)
+        {
+            talloc_free(global);
+            return false;
+        }
+    }
+
+    struct MPOpts *opts = config->optstruct;
+    if (!opts->demuxer_thread || (opts->stream_dump && opts->stream_dump[0]) ||
+        (opts->demux_opts->record_file && opts->demux_opts->record_file[0]) ||
+        (opts->play_start.type != REL_TIME_NONE &&
+         (opts->play_start.type != REL_TIME_ABSOLUTE || opts->play_start.pos < 0)))
+    {
+        talloc_free(global);
+        return false;
+    }
+
+    cancel_open(mpctx);
+    mpctx->open_prefetch_global = global;
+    mpctx->open_prefetch_config = config;
+    mpctx->open_prefetch_id = id;
+    mpctx->open_prefetch_start = opts->play_start.type == REL_TIME_ABSOLUTE
+        ? opts->play_start.pos : 0;
+    mpctx->open_prefetch_trim = trim;
+    mpctx->open_prefetch_range_pending = true;
+    start_open(mpctx, url, STREAM_ORIGIN_DIRECT, true,
+               dovi_fel_open_policy(mpctx, url, false));
+    return mpctx->open_active;
+}
+
+bool mp_update_file_prefetch(struct MPContext *mpctx, int64_t id, double start,
+                             double trim)
+{
+    if (id <= 0 || id != mpctx->open_prefetch_id || mpctx->open_prefetch_entry ||
+        !isfinite(start) || start < 0 || !isfinite(trim) || trim < 0)
+        return false;
+
+    mpctx->open_prefetch_start = start;
+    mpctx->open_prefetch_trim = trim;
+    mpctx->open_prefetch_range_pending = true;
+    return true;
+}
+
+void mp_cancel_file_prefetch(struct MPContext *mpctx, int64_t id)
+{
+    if (mpctx->open_prefetch_id && (!id || id == mpctx->open_prefetch_id))
+        cancel_open(mpctx);
+}
+
+void mp_select_file_prefetch(struct MPContext *mpctx, int64_t id, uint64_t entry)
+{
+    if (id && id == mpctx->open_prefetch_id)
+        mpctx->open_prefetch_entry = entry;
+    else
+        mp_cancel_file_prefetch(mpctx, 0);
+}
+
+void mp_pause_file_prefetch(struct MPContext *mpctx, bool paused)
+{
+    if (mpctx->open_prefetch_id && atomic_load(&mpctx->open_done) &&
+        mpctx->open_res_demuxer)
+        demux_pause_bounded_prefetch(mpctx->open_res_demuxer, paused);
+}
+
+static bool wait_for_demux_open(struct MPContext *mpctx)
+{
+    if (!mpctx->open_active)
+        return false;
+
+    mp_cancel_set_parent(mpctx->open_cancel, mpctx->playback_abort);
+    while (!mpctx->stop_play && mpctx->open_active &&
+           !atomic_load(&mpctx->open_done))
+        mp_idle(mpctx);
+
+    if (mpctx->stop_play)
+        mp_abort_playback_async(mpctx);
+    return !mpctx->stop_play && mpctx->open_active;
+}
+
+static bool file_prefetch_matches(struct MPContext *mpctx, const char *url,
+                                  enum demux_dovi_fel_policy policy)
+{
+    return mpctx->open_prefetch_entry == mpctx->playing->id &&
+           strcmp(mpctx->open_url, url) == 0 &&
+           mpctx->open_dovi_fel_policy == policy &&
+           m_config_file_snapshot_matches(mpctx->open_prefetch_config, mpctx->mconfig);
+}
+
+static void check_file_prefetch(struct MPContext *mpctx, const char *url,
+                                enum demux_dovi_fel_policy policy)
+{
+    int64_t id = mpctx->open_prefetch_id;
+    if (!id)
+        return;
+
+    if (!file_prefetch_matches(mpctx, url, policy) ||
+        !wait_for_demux_open(mpctx) || mpctx->open_prefetch_id != id ||
+        !mpctx->open_res_demuxer ||
+        !file_prefetch_matches(mpctx, mpctx->stream_open_filename, policy) ||
+        !demux_adopt_bounded_prefetch(mpctx->open_res_demuxer,
+                                     mpctx->open_prefetch_global))
+    {
+        if (mpctx->open_prefetch_id == id)
+            cancel_open(mpctx);
+        return;
+    }
+
+    MP_VERBOSE(mpctx, "Using prefetched file.\n");
+    mpctx->demuxer_snapshot = mpctx->open_prefetch_config;
+    mpctx->open_prefetch_global = NULL;
+}
+
 static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_fel_retry)
 {
     char *url = mpctx->stream_open_filename;
     enum demux_dovi_fel_policy policy = dovi_fel_open_policy(mpctx, url, dovi_fel_retry);
 
-    if (mpctx->open_active) {
+    check_file_prefetch(mpctx, url, policy);
+    if (mpctx->stop_play)
+        goto cancel;
+    url = mpctx->stream_open_filename;
+    policy = dovi_fel_open_policy(mpctx, url, dovi_fel_retry);
+
+    if (mpctx->open_active && !mpctx->open_prefetch_id) {
         bool done = atomic_load(&mpctx->open_done);
         bool failed = done && !mpctx->open_res_demuxer;
         bool correct_url = strcmp(mpctx->open_url, url) == 0;
@@ -1462,19 +1663,8 @@ static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_fel_retry)
         start_open(mpctx, url, mpctx->playing->stream_flags, false,
                    policy);
 
-    // If thread failed to start, cancel the playback
-    if (!mpctx->open_active)
+    if (!wait_for_demux_open(mpctx))
         goto cancel;
-
-    // User abort should cancel the opener now.
-    mp_cancel_set_parent(mpctx->open_cancel, mpctx->playback_abort);
-
-    while (!atomic_load(&mpctx->open_done)) {
-        mp_idle(mpctx);
-
-        if (mpctx->stop_play)
-            mp_abort_playback_async(mpctx);
-    }
 
     if (mpctx->open_res_demuxer) {
         mpctx->demuxer = mpctx->open_res_demuxer;
@@ -1485,7 +1675,7 @@ static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_fel_retry)
     }
 
 cancel:
-    cancel_open(mpctx); // cleanup
+    cancel_open(mpctx);
 }
 
 void prefetch_next(struct MPContext *mpctx)

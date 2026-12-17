@@ -1682,6 +1682,20 @@ static int mp_property_demuxer_cache_idle(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, s.idle);
 }
 
+static int mp_property_file_prefetch(void *ctx, struct m_property *prop,
+                                     int action, void *arg)
+{
+    struct MPContext *mpctx = ctx;
+    return m_property_bool_ro(action, arg, mpctx->opts->demuxer_thread);
+}
+
+static int mp_property_file_prefetch_failed_id(void *ctx, struct m_property *prop,
+                                               int action, void *arg)
+{
+    struct MPContext *mpctx = ctx;
+    return m_property_int64_ro(action, arg, mpctx->file_prefetch_failed_id);
+}
+
 static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
                                            int action, void *arg)
 {
@@ -5130,6 +5144,8 @@ static const struct m_property mp_properties_base[] = {
     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
     {"demuxer-start-time", mp_property_demuxer_start_time},
     {"demuxer-cache-state", mp_property_demuxer_cache_state},
+    {"file-prefetch", mp_property_file_prefetch},
+    {"file-prefetch-failed-id", mp_property_file_prefetch_failed_id},
     {"cache-buffering-state", mp_property_cache_buffering},
     {"paused-for-cache", mp_property_paused_for_cache},
     {"demuxer-via-network", mp_property_demuxer_is_network},
@@ -6953,6 +6969,28 @@ static struct playlist_entry *get_insert_entry(struct MPContext *mpctx, struct l
     }
 }
 
+static void cmd_prefetch_file(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    if (!mp_prefetch_file(cmd->mpctx, cmd->args[1].v.i64, cmd->args[0].v.s,
+                          cmd->args[3].v.str_list, cmd->args[2].v.d))
+        cmd->success = false;
+}
+
+static void cmd_cancel_file_prefetch(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    mp_cancel_file_prefetch(cmd->mpctx, cmd->args[0].v.i64);
+}
+
+static void cmd_update_file_prefetch(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    if (!mp_update_file_prefetch(cmd->mpctx, cmd->args[0].v.i64,
+                                 cmd->args[1].v.d, cmd->args[2].v.d))
+        cmd->success = false;
+}
+
 static void cmd_loadfile(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -6983,6 +7021,7 @@ static void cmd_loadfile(void *p)
     node_map_add_int64(res, "playlist_entry_id", entry->id);
 
     if (action.type == LOAD_TYPE_REPLACE || (action.play && !mpctx->playlist->current)) {
+        mp_select_file_prefetch(mpctx, cmd->args[4].v.i64, entry->id);
         if (mpctx->opts->position_save_on_quit) // requested in issue #1148
             mp_write_watch_later_conf(mpctx);
         mp_set_playlist_entry(mpctx, entry);
@@ -7122,7 +7161,10 @@ static void cmd_stop(void *p)
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
     int flags = cmd->args[0].v.i;
+    int64_t prefetch_id = cmd->args[1].v.i64;
 
+    if (!prefetch_id || prefetch_id != mpctx->open_prefetch_id)
+        mp_cancel_file_prefetch(mpctx, 0);
     if (!(flags & 1))
         playlist_clear(mpctx->playlist);
 
@@ -8270,7 +8312,8 @@ const struct mp_cmd_def mp_cmds[] = {
                                        .flags = MP_CMD_OPT_ARG} },
         .priv = &(const bool){1} },
     { "stop", cmd_stop,
-        { {"flags", OPT_FLAGS(v.i, {"keep-playlist", 1}), .flags = MP_CMD_OPT_ARG} }
+        { {"flags", OPT_FLAGS(v.i, {"keep-playlist", 1}), .flags = MP_CMD_OPT_ARG},
+          {"prefetch-id", OPT_INT64(v.i64), .flags = MP_CMD_OPT_ARG} }
     },
     { "frame-step", cmd_frame_step,
         {
@@ -8524,7 +8567,21 @@ const struct mp_cmd_def mp_cmds[] = {
                 .flags = MP_CMD_OPT_ARG},
             {"index", OPT_INT(v.i), OPTDEF_INT(-1)},
             {"options", OPT_KEYVALUELIST(v.str_list), .flags = MP_CMD_OPT_ARG},
+            {"prefetch-id", OPT_INT64(v.i64), .flags = MP_CMD_OPT_ARG},
         },
+    },
+    {"prefetch-file", cmd_prefetch_file,
+        {{"url", OPT_STRING(v.s)}, {"id", OPT_INT64(v.i64), M_RANGE(1, INT64_MAX)},
+         {"trim", OPT_DOUBLE(v.d), M_RANGE(0, DBL_MAX)},
+         {"options", OPT_KEYVALUELIST(v.str_list), .flags = MP_CMD_OPT_ARG}},
+    },
+    {"cancel-file-prefetch", cmd_cancel_file_prefetch,
+        {{"id", OPT_INT64(v.i64), M_RANGE(1, INT64_MAX)}},
+    },
+    {"update-file-prefetch", cmd_update_file_prefetch,
+        {{"id", OPT_INT64(v.i64), M_RANGE(1, INT64_MAX)},
+         {"start", OPT_DOUBLE(v.d), M_RANGE(0, DBL_MAX)},
+         {"trim", OPT_DOUBLE(v.d), M_RANGE(0, DBL_MAX)}},
     },
     { "loadlist", cmd_loadlist,
         {
@@ -8962,6 +9019,7 @@ void handle_command_updates(struct MPContext *mpctx)
 
     // Depends on polling demuxer wakeup callback notifications.
     cache_dump_poll(mpctx);
+    mp_process_file_prefetch(mpctx);
 }
 
 void run_command_opts(struct MPContext *mpctx)
@@ -9032,6 +9090,9 @@ void mp_option_change_callback(void *ctx, struct m_config_option *co, uint64_t f
     struct MPContext *mpctx = ctx;
     struct MPOpts *opts = mpctx->opts;
     void *opt_ptr = !co ? NULL : co->data; // NULL on start
+
+    if (co && mpctx->demuxer_snapshot)
+        m_config_update_file_snapshot(mpctx->demuxer_snapshot, co);
 
     if (co)
         mp_notify_property(mpctx, co->name);

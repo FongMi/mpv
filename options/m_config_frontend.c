@@ -236,6 +236,64 @@ void m_config_restore_backups(struct m_config *config)
     restore_backups(&config->backup_opts, config);
 }
 
+struct m_config *m_config_new_file_snapshot(void *ta_parent,
+    struct m_config *config, const struct m_sub_options *root)
+{
+    struct m_config *snapshot = m_config_new(ta_parent, mp_null_log, root);
+    for (int n = 0; n < config->num_opts; n++) {
+        struct m_config_option *from = &config->opts[n];
+        struct m_config_option *to = &snapshot->opts[n];
+        mp_assert(from->opt_id == to->opt_id);
+        if (!from->data)
+            continue;
+        m_option_copy(from->opt, to->data, from->data);
+        m_config_cache_write_opt(snapshot->cache, to->data);
+    }
+
+    for (struct m_opt_backup *bc = config->backup_opts; bc; bc = bc->next) {
+        struct m_config_option *to = &snapshot->opts[bc->co - config->opts];
+        if (bc->nval && !m_option_equal(bc->co->opt, bc->co->data, bc->nval))
+            continue;
+        m_option_copy(to->opt, to->data, bc->backup);
+        m_config_cache_write_opt(snapshot->cache, to->data);
+    }
+    return snapshot;
+}
+
+bool m_config_file_snapshot_matches(struct m_config *snapshot,
+                                    struct m_config *config)
+{
+    for (int n = 0; n < config->num_opts; n++) {
+        struct m_config_option *co = &config->opts[n];
+        // Track selection, playback state and UI metadata are applied after open.
+        if (!co->data || strcmp(co->name, "pause") == 0 ||
+            strcmp(co->name, "start") == 0 || strcmp(co->name, "end") == 0 ||
+            strcmp(co->name, "force-media-title") == 0 ||
+            strcmp(co->name, "aid") == 0 || strcmp(co->name, "alang") == 0 ||
+            strcmp(co->name, "vid") == 0 || strcmp(co->name, "vlang") == 0 ||
+            strcmp(co->name, "sid") == 0 || strcmp(co->name, "slang") == 0 ||
+            strcmp(co->name, "secondary-sid") == 0)
+            continue;
+        if (!m_option_equal(co->opt, co->data, snapshot->opts[n].data)) {
+            MP_VERBOSE(config, "Prefetched file option changed: %s\n", co->name);
+            return false;
+        }
+    }
+    return true;
+}
+
+void m_config_update_file_snapshot(struct m_config *snapshot,
+                                   struct m_config_option *option)
+{
+    if (!option->data)
+        return;
+    struct m_config_option *target = m_config_get_co_raw(snapshot, bstr0(option->name));
+    if (target && target->data) {
+        m_option_copy(option->opt, target->data, option->data);
+        m_config_cache_write_opt(snapshot->cache, target->data);
+    }
+}
+
 bool m_config_watch_later_backup_opt_changed(struct m_config *config,
                                              char *opt_name)
 {
@@ -753,7 +811,7 @@ int m_config_set_option_cli(struct m_config *config, struct bstr name,
     struct m_config_option *co =
         m_config_mogrify_cli_opt(config, &name, &negate, &(int){0});
 
-    if (!co) {
+    if (!co || ((flags & M_SETOPT_SNAPSHOT) && !co->data)) {
         r = M_OPT_UNKNOWN;
         goto done;
     }

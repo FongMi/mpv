@@ -247,6 +247,7 @@ struct demuxer_params {
     int stream_flags;
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
+    bool progressive_prefetch;
     enum demux_dovi_fel_policy dovi_fel_policy;
     // result
     bool demuxer_failed;
@@ -368,6 +369,11 @@ void demux_start_thread(struct demuxer *demuxer);
 void demux_stop_thread(struct demuxer *demuxer);
 void demux_set_wakeup_cb(struct demuxer *demuxer, void (*cb)(void *ctx), void *ctx);
 void demux_start_prefetch(struct demuxer *demuxer);
+void demux_pause_bounded_prefetch(struct demuxer *demuxer, bool paused);
+void demux_set_bounded_prefetch_range(struct demuxer *demuxer, double start,
+                                      double seek_pts, double end);
+bool demux_adopt_bounded_prefetch(struct demuxer *demuxer,
+                                  struct mpv_global *open_global);
 void demux_drive_nav(struct demuxer *demuxer);
 void demux_nav_refresh(struct demuxer *demuxer);
 void demux_set_stream_absent(struct demuxer *demuxer, struct sh_stream *sh,

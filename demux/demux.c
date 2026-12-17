@@ -170,7 +170,16 @@ const struct m_sub_options demux_conf = {
     .get_sub_options = get_demux_sub_opts,
 };
 
+#define MAX_PREFETCH_PACKET_BYTES (16 * 1024 * 1024)
+
 struct demux_internal {
+    struct mpv_global *prefetch_global;
+    double prefetch_start;
+    double prefetch_end;
+    bool bounded_prefetch;
+    bool prefetch_paused;
+    bool prefetch_overflow;
+    bool prefetch_adopted;
     struct mp_log *log;
     struct mpv_global *global;
     struct demux_packet_pool *packet_pool;
@@ -1218,7 +1227,9 @@ static void demux_dealloc(struct demux_internal *in)
         talloc_free(in->streams[n]);
     mp_mutex_destroy(&in->lock);
     mp_cond_destroy(&in->wakeup);
+    struct mpv_global *prefetch_global = in->prefetch_global;
     talloc_free(in->d_user);
+    talloc_free(prefetch_global);
 }
 
 void demux_free(struct demuxer *demuxer)
@@ -1346,6 +1357,20 @@ void demux_start_prefetch(struct demuxer *demuxer)
     mp_mutex_lock(&in->lock);
     in->reading = true;
     mp_cond_signal(&in->wakeup);
+    mp_mutex_unlock(&in->lock);
+}
+
+void demux_pause_bounded_prefetch(struct demuxer *demuxer, bool paused)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    if (in->prefetch_paused != paused) {
+        in->prefetch_paused = paused;
+        if (!paused && !in->eof) {
+            in->reading = true;
+            mp_cond_signal(&in->wakeup);
+        }
+    }
     mp_mutex_unlock(&in->lock);
 }
 
@@ -2398,6 +2423,10 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
 // Returns true if there was "progress" (lock was released temporarily).
 static bool read_packet(struct demux_internal *in)
 {
+    if (in->bounded_prefetch && (in->prefetch_paused || in->prefetch_overflow ||
+                                in->prefetch_end == MP_NOPTS_VALUE))
+        return false;
+
     bool was_reading = in->reading;
     in->reading = false;
 
@@ -2408,6 +2437,7 @@ static bool read_packet(struct demux_internal *in)
     // the minimum, or if a stream explicitly needs new packets. Also includes
     // safe-guards against packet queue overflow.
     bool read_more = false, prefetch_more = false, refresh_more = false;
+    bool prefetch_av = false;
     uint64_t total_fw_bytes = 0;
     for (int n = 0; n < in->num_streams; n++)
         total_fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
@@ -2415,6 +2445,12 @@ static bool read_packet(struct demux_internal *in)
         in->hyst_active = false;
     for (int n = 0; n < in->num_streams; n++) {
         struct demux_stream *ds = in->streams[n]->ds;
+        if (in->bounded_prefetch && ds->eager && !ds->still_image &&
+            (ds->type == STREAM_VIDEO || ds->type == STREAM_AUDIO))
+        {
+            prefetch_av |= ds->queue->last_ts == MP_NOPTS_VALUE ||
+                           ds->queue->last_ts < in->prefetch_end;
+        }
         if (ds->eager) {
             read_more |= !ds->reader_head;
             if (in->back_demuxing)
@@ -2438,6 +2474,13 @@ static bool read_packet(struct demux_internal *in)
                 prefetch_more |= ds->queue->last_ts - ds->base_ts < in->min_secs;
         }
     }
+
+    if (in->bounded_prefetch &&
+        (!prefetch_av || in->total_bytes >= MAX_PREFETCH_PACKET_BYTES))
+        return false;
+
+    if (in->bounded_prefetch)
+        prefetch_more = true;
 
     // While interactive disc navigation is active, never read ahead. It would
     // advance the disc VM past what the user is watching. Reads still happen
@@ -2517,7 +2560,14 @@ static bool read_packet(struct demux_internal *in)
 
     if (pkt) {
         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
-        add_packet_locked(in->streams[pkt->stream], pkt);
+        if (in->bounded_prefetch &&
+            demux_packet_estimate_total_size(pkt) > MAX_PREFETCH_PACKET_BYTES - in->total_bytes)
+        {
+            in->prefetch_overflow = true;
+            demux_packet_pool_push(in->packet_pool, pkt);
+        } else {
+            add_packet_locked(in->streams[pkt->stream], pkt);
+        }
     }
 
     if (!in->seeking) {
@@ -2749,7 +2799,7 @@ static void update_opts(struct demuxer *demuxer)
         in->using_network_cache_opts = false;
     }
 
-    if (in->seekable_cache && opts->disk_cache && !in->cache) {
+    if (in->seekable_cache && opts->disk_cache && !in->cache && !in->bounded_prefetch) {
         in->cache = demux_cache_create(in->global, in->log);
         if (!in->cache)
             MP_ERR(in, "Failed to create file cache.\n");
@@ -2786,7 +2836,8 @@ static bool thread_work(struct demux_internal *in)
     struct demux_opts *opts = in->d_user->opts;
     size_t old_max_bytes = opts->max_bytes;
     size_t old_max_bytes_bw = opts->max_bytes_bw;
-    if (m_config_cache_update(in->d_user->opts_cache)) {
+    if (m_config_cache_update(in->d_user->opts_cache) || in->prefetch_adopted) {
+        in->prefetch_adopted = false;
         update_opts(in->d_user);
         if (opts->max_bytes + opts->max_bytes_bw < old_max_bytes + old_max_bytes_bw)
             demux_packet_pool_clear(in->packet_pool);
@@ -3631,6 +3682,10 @@ static struct demuxer *open_given_type(struct mpv_global *global,
     if (mp_cancel_test(sinfo->cancel))
         return NULL;
 
+    if (params->progressive_prefetch && desc != &demuxer_desc_matroska &&
+        desc != &demuxer_desc_lavf)
+        return NULL;
+
     if (params->depth > 10) {
         mp_err(log, "Demuxer recursion depth exceeded.\n");
         return NULL;
@@ -3681,6 +3736,9 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         .stats = stats_ctx_create(in, global, "demuxer"),
         .can_cache = params->is_top_level,
         .can_record = params->stream_record,
+        .bounded_prefetch = params->progressive_prefetch,
+        .prefetch_start = MP_NOPTS_VALUE,
+        .prefetch_end = MP_NOPTS_VALUE,
         .d_thread = talloc(demuxer, struct demuxer),
         .d_user = demuxer,
         .after_seek = true, // (assumed identical to initial demuxer state)
@@ -4161,6 +4219,48 @@ static void switch_to_fresh_cache_range(struct demux_internal *in)
     add_missing_streams(in, range);
 
     switch_current_range(in, range);
+}
+
+void demux_set_bounded_prefetch_range(struct demuxer *demuxer, double start,
+                                      double seek_pts, double end)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    if (in->bounded_prefetch && in->seekable_cache && !in->prefetch_overflow &&
+        !in->d_thread->failed)
+    {
+        in->prefetch_end = end;
+        if (end != MP_NOPTS_VALUE) {
+            double previous = MP_PTS_OR_DEF(in->prefetch_start, demuxer->start_time);
+            if (start != previous && !find_cache_seek_range(in, start, 0))
+                queue_seek(in, seek_pts, SEEK_HR, true);
+            in->prefetch_start = start;
+            if (!in->eof)
+                in->reading = true;
+            mp_cond_signal(&in->wakeup);
+        }
+    }
+    mp_mutex_unlock(&in->lock);
+}
+
+bool demux_adopt_bounded_prefetch(struct demuxer *demuxer,
+                                  struct mpv_global *open_global)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    // Playback can take over before the bounded reader has buffered its start.
+    bool ready = in->bounded_prefetch && !in->prefetch_overflow &&
+                 !in->d_thread->failed;
+    if (ready) {
+        in->prefetch_global = open_global;
+        in->bounded_prefetch = false;
+        in->prefetch_adopted = true;
+        // The playback reader resumes demuxing once it has selected its tracks.
+        in->reading = false;
+        mp_cond_signal(&in->wakeup);
+    }
+    mp_mutex_unlock(&in->lock);
+    return ready;
 }
 
 int demux_seek(demuxer_t *demuxer, double seek_pts, int flags)
