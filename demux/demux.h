@@ -278,7 +278,7 @@ typedef struct demuxer {
     bool is_network; // opened directly from a network stream
     bool is_streaming; // implies a "slow" input, such as network or FUSE
     enum demux_live_state live_state;
-    bool failed; // terminal failure; synchronized by demux_update()
+    int failed; // zero or a negative mpv error, synchronized by demux_update()
     int stream_origin; // any STREAM_ORIGIN_* (set from source stream)
     bool access_references; // allow opening other files/URLs
     int depth; // demuxer depth, 0 for top-level
@@ -356,6 +356,7 @@ void demux_set_runtime_state(struct demuxer *demuxer, double duration,
                              enum demux_live_state live_state, bool seekable,
                              const char *hls_ad_timeline);
 void demux_set_failed(struct demuxer *demuxer);
+void demux_set_error(struct demuxer *demuxer, int error);
 
 struct mp_cancel;
 struct demuxer *demux_open_url(const char *url,

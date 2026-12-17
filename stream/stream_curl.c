@@ -1112,6 +1112,8 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         p->count -= copy;
     }
 
+    s->read_error = !copy && p->stream_error &&
+                    !atomic_load_explicit(&p->aborted, memory_order_relaxed);
     bool unpause = p->paused && !p->stream_eof && !p->stream_error &&
                    p->buffer_size - p->count >= p->buffer_size / 2;
 

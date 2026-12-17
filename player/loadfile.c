@@ -353,7 +353,7 @@ static void handle_demuxer_failure(struct MPContext *mpctx)
     if (mpctx->demuxer && mpctx->demuxer->failed &&
         (!mpctx->stop_play || mpctx->stop_play == AT_END_OF_FILE))
     {
-        mpctx->error_playing = MPV_ERROR_UNKNOWN_FORMAT;
+        mpctx->error_playing = mpctx->demuxer->failed;
         mpctx->stop_play = PT_ERROR;
     }
 }

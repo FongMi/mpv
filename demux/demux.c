@@ -39,6 +39,7 @@
 #include "common/stats.h"
 #include "misc/charset_conv.h"
 #include "misc/thread_tools.h"
+#include "mpv/client.h"
 #include "osdep/timer.h"
 #include "osdep/threads.h"
 
@@ -1135,15 +1136,20 @@ void demux_set_runtime_state(struct demuxer *demuxer, double duration,
     mp_mutex_unlock(&in->lock);
 }
 
-// Report an unrecoverable failure from the demuxer thread. The player maps
-// this to a playback error, rather than treating the following EOF as an end.
 void demux_set_failed(struct demuxer *demuxer)
+{
+    demux_set_error(demuxer, MPV_ERROR_UNKNOWN_FORMAT);
+}
+
+// Report an unrecoverable failure from the demuxer thread.
+void demux_set_error(struct demuxer *demuxer, int error)
 {
     struct demux_internal *in = demuxer->in;
     mp_assert(demuxer == in->d_thread);
+    mp_assert(error < MPV_ERROR_SUCCESS);
     mp_mutex_lock(&in->lock);
     if (!demuxer->failed) {
-        demuxer->failed = true;
+        demuxer->failed = error;
         in->events |= DEMUX_EVENT_FAILED;
         if (in->wakeup_cb)
             in->wakeup_cb(in->wakeup_cb_ctx);
