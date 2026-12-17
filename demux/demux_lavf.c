@@ -1585,6 +1585,11 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
     if (lavf_check_file(demuxer, check) < 0)
         goto fail;
 
+    if (demuxer->params->progressive_prefetch &&
+        strcmp(priv->avif->name, "mov,mp4,m4a,3gp,3g2,mj2") != 0 &&
+        strcmp(priv->avif->name, "matroska,webm") != 0)
+        goto fail;
+
     avfc = avformat_alloc_context();
     if (!avfc)
         goto fail;

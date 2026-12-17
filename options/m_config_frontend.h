@@ -113,6 +113,13 @@ typedef struct m_config {
 struct m_config *m_config_new(void *talloc_ctx, struct mp_log *log,
                               const struct m_sub_options *root);
 
+struct m_config *m_config_new_file_snapshot(void *ta_parent,
+    struct m_config *config, const struct m_sub_options *root);
+bool m_config_file_snapshot_matches(struct m_config *snapshot,
+                                    struct m_config *config);
+void m_config_update_file_snapshot(struct m_config *snapshot,
+                                   struct m_config_option *option);
+
 // Create a m_config for the given desc. This is for --af/--vf, which have
 // different sub-options for every filter (represented by separate desc
 // structs).
@@ -157,6 +164,7 @@ enum {
     M_SETOPT_PRESERVE_CMDLINE = 32, // Don't set if already marked as FROM_CMDLINE
     M_SETOPT_NO_PRE_PARSE = 128,    // Reject M_OPT_PREPARSE options
     M_SETOPT_NO_OVERWRITE = 256,    // Skip options marked with FROM_*
+    M_SETOPT_SNAPSHOT = 512,        // Require storage in this config, including CLI actions.
 };
 
 // Set the named option to the given string. This is for command line and config

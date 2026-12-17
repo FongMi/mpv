@@ -489,6 +489,10 @@ typedef struct MPContext {
     mp_thread open_thread;
     bool open_active; // open_thread is a valid thread handle, all setup
     atomic_bool open_done;
+    int64_t file_prefetch_failed_id;
+    double open_prefetch_start;
+    double open_prefetch_trim;
+    bool open_prefetch_range_pending;
     // --- All fields below are immutable while open_active is true.
     //     Otherwise, they're owned by MPContext.
     struct mp_cancel *open_cancel;
@@ -498,6 +502,11 @@ typedef struct MPContext {
     bool open_for_prefetch;
     enum demux_dovi_fel_policy open_dovi_fel_policy;
     bool demuxer_changed;
+    struct mpv_global *open_prefetch_global;
+    struct m_config *open_prefetch_config;
+    int64_t open_prefetch_id;
+    uint64_t open_prefetch_entry;
+    struct m_config *demuxer_snapshot;
     // --- All fields below are owned by open_thread, unless open_done was set
     //     to true.
     struct demuxer *open_res_demuxer;
@@ -593,6 +602,14 @@ void autoload_external_files(struct MPContext *mpctx, struct mp_cancel *cancel);
 struct track *select_default_track(struct MPContext *mpctx, int order,
                                    enum stream_type type);
 void prefetch_next(struct MPContext *mpctx);
+bool mp_prefetch_file(struct MPContext *mpctx, int64_t id, const char *url,
+                      char **options, double trim);
+bool mp_update_file_prefetch(struct MPContext *mpctx, int64_t id, double start,
+                             double trim);
+void mp_process_file_prefetch(struct MPContext *mpctx);
+void mp_cancel_file_prefetch(struct MPContext *mpctx, int64_t id);
+void mp_select_file_prefetch(struct MPContext *mpctx, int64_t id, uint64_t entry);
+void mp_pause_file_prefetch(struct MPContext *mpctx, bool paused);
 void update_lavfi_complex(struct MPContext *mpctx);
 void update_vo_chain_el_state(struct MPContext *mpctx);
 bool track_uses_dovi_p7_hdr10_fallback(struct track *track);
