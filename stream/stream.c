@@ -552,6 +552,7 @@ static int stream_read_unbuffered(stream_t *s, void *buf, int len)
 
     int res = 0;
     // we will retry even if we already reached EOF previously.
+    s->read_error = false;
     if (s->fill_buffer && !mp_cancel_test(s->cancel))
         res = s->fill_buffer(s, buf, len);
     if (res <= 0) {
@@ -740,6 +741,7 @@ void stream_drop_buffers(stream_t *s)
     s->pos = stream_tell(s);
     s->buf_start = s->buf_cur = s->buf_end = 0;
     s->eof = 0;
+    s->read_error = false;
     stream_resize_buffer(s, 0, 0);
 }
 
@@ -791,7 +793,9 @@ bool stream_seek(stream_t *s, int64_t pos)
     MP_TRACE(s, "seek request from %" PRId64 " to %" PRId64 "\n",
              stream_tell(s), pos);
 
-    s->eof = 0; // eof should be set only on read; seeking always clears it
+    // EOF and read errors describe reads at the old position.
+    s->eof = 0;
+    s->read_error = false;
 
     if (pos < 0) {
         MP_ERR(s, "Invalid seek to negative position %lld!\n", (long long)pos);
