@@ -1,0 +1,58 @@
+local file = assert(io.open(assert(arg[1]), "rb"))
+local source = file:read("*a"):gsub("\r\n", "\n")
+file:close()
+local body = assert(source:match("\n(local function append_dolby_vision.-\nend)\n"))
+local decoder_output = assert(source:match("\n(local function append_decoder_output.-\nend)\n"))
+local compile = loadstring or load
+local factory = assert(compile("return function(mp, append, format)\n" .. body .. "\n" ..
+                              decoder_output ..
+                              "\nreturn append_dolby_vision, append_decoder_output\nend"))()
+
+local properties = {}
+local function get_property(name)
+    return properties[name]
+end
+local function append(page, value, options)
+    page[options.prefix] = value
+end
+local add_dolby_vision, add_decoder_output = factory({get_property_native=get_property,
+                                                    get_property=get_property}, append, string.format)
+
+local function route(source_profile, profile, decoder)
+    local page = {}
+    add_dolby_vision(page, {decoder=decoder,
+                           ["source-dolby-vision-profile"]=source_profile,
+                           ["dolby-vision-profile"]=profile})
+    return page["Dolby Vision:"] or "", page
+end
+
+properties["current-vo"] = "gpu-next"
+assert(route(nil, 7) == "P7")
+properties["dolby-vision-fel-info"] = {
+    ["bl-decoder"]="hevc_mediacodec", ["el-decoder"]="hevc_mediacodec", ["rendered-frames"]=53,
+}
+local active, fel = route(nil, 7)
+assert(active == "P7 FEL · Dual MediaCodec + Vulkan")
+assert(fel["BL Decoder:"] == "hevc_mediacodec")
+assert(fel["EL Decoder:"] == "hevc_mediacodec")
+assert(fel["FEL Frames:"] == 53)
+assert(route(7, 8) == "P7 → P8.1")
+assert(route(7, nil) == "P7 → HDR10 (BL)")
+assert(route(nil, 5) == "P5")
+assert(route(nil, nil) == "")
+properties["dolby-vision-fel-info"] = nil
+local preserved, inactive = route(nil, 7)
+assert(preserved == "P7")
+assert(inactive["FEL Frames:"] == nil)
+properties["current-vo"] = "mediacodec_embed"
+properties["vo-configured"] = true
+assert(route(nil, 7) == "P7")
+assert(route(nil, 7, "hevc_mediacodec") == "P7 Native (MediaCodec)")
+assert(route(7, 8, "hevc_mediacodec") == "P7 → P8.1")
+assert(source:match("local function add_video%(s%).-append_dolby_vision%(s, track%)"))
+local page = {}
+add_decoder_output(page)
+assert(page["Decoder Output:"] == nil)
+properties["video-dec-params"] = {pixelformat="p010", primaries="bt.2020", gamma="pq"}
+add_decoder_output(page)
+assert(page["Decoder Output:"] == "p010 / bt.2020 / pq")

@@ -168,6 +168,8 @@ if features['lua']
              args: [files('stats_audio.lua'), files('../player/lua/stats.lua')])
         test('stats-motion', lua_test,
              args: [files('stats_motion.lua'), files('../player/lua/stats.lua')])
+        test('stats-dolby-vision', lua_test,
+             args: [files('stats_dolby_vision.lua'), files('../player/lua/stats.lua')])
     endif
 endif
 
