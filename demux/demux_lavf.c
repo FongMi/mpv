@@ -48,6 +48,7 @@
 #include "misc/bstr.h"
 #include "misc/charset_conv.h"
 #include "misc/thread_tools.h"
+#include "mpv/client.h"
 
 #include "stream/stream.h"
 #include "stream/stream_curl.h"
@@ -370,7 +371,9 @@ static int mp_read(void *opaque, uint8_t *buf, int size)
 
     MP_TRACE(demuxer, "%d=mp_read(%p, %p, %d), pos: %"PRId64", eof:%d\n",
              ret, stream, buf, size, stream_tell(stream), stream->eof);
-    return ret ? ret : AVERROR_EOF;
+    if (ret)
+        return ret;
+    return stream->read_error ? AVERROR(EIO) : AVERROR_EOF;
 }
 
 static int64_t mp_seek(void *opaque, int64_t pos, int whence)
@@ -1915,15 +1918,19 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
     }
     if (r < 0) {
         av_packet_free(&pkt);
-        if (r == AVERROR_EOF)
-            return false;
         if (demux_read_interrupted(demux)) {
             MP_VERBOSE(demux, "read interrupted: %s.\n", av_err2str(r));
             return false;
         }
+        if (priv->stream && priv->stream->read_error) {
+            demux_set_error(demux, MPV_ERROR_LOADING_FAILED);
+            return false;
+        }
+        if (r == AVERROR_EOF)
+            return false;
         MP_WARN(demux, "error reading packet: %s.\n", av_err2str(r));
         if (priv->retry_counter >= 10) {
-            MP_ERR(demux, "...treating it as fatal error.\n");
+            demux_set_error(demux, MPV_ERROR_LOADING_FAILED);
             return false;
         }
         priv->retry_counter += 1;

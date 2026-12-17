@@ -281,6 +281,14 @@ static void do_read_next_packet(struct demuxer *demuxer,
     }
 
     struct demux_packet *pkt = demux_read_any_packet(seg->d, NULL);
+    if (!pkt) {
+        demux_update(seg->d, MP_NOPTS_VALUE);
+        if (seg->d->failed) {
+            demux_set_error(demuxer, seg->d->failed);
+            src->eof_reached = true;
+            return;
+        }
+    }
     if (!pkt || (!src->no_clip && pkt->pts >= seg->end))
         src->eos_packets += 1;
 
