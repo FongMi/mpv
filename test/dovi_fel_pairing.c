@@ -6,9 +6,7 @@
 #include <string.h>
 
 #define QUEUE_MAX 16
-#define FEL_QUEUE_MAX 2
 #define MP_NOPTS_VALUE (-1e20)
-#define PTS_MATCH_TOLERANCE 0.0005
 #define VDCTRL_CHECK_FORCED_EOF 1
 #define MP_ERR(...) ((void)0)
 #define MP_VERBOSE(...) ((void)0)
@@ -126,8 +124,9 @@ int main(void)
     expect_pair(&f, &out, 79.204);
     assert(state.fel_pairs == 3);
 
+    // Once paired, even a 100 us offset exceeds the production tolerance.
     queue_frame(&bl, 79.246);
-    queue_frame(&el, 79.287);
+    queue_frame(&el, 79.2461);
     pair_process(&f);
     assert(f.failed && !out.written);
     pair_reset(&f);

@@ -28,7 +28,10 @@ def generate(root, output):
 
 def generate_pairing(root, output):
     source = (root / "filters/f_enhancement_pair.c").read_text(encoding="utf-8")
-    code = re.search(r"(?ms)^struct priv \{.*?^\};", source)[0] + "\n"
+    code = ""
+    for name in ("PTS_MATCH_TOLERANCE", "FEL_QUEUE_MAX"):
+        code += re.search(r"^#define " + name + r" .+", source, re.M)[0] + "\n"
+    code += re.search(r"(?ms)^struct priv \{.*?^\};", source)[0] + "\n"
     for name in ("pts_cmp", "drain_pin", "pop_head", "take_head", "pair_process",
                  "pair_reset"):
         code += function(source, name)
