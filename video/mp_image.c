@@ -942,6 +942,35 @@ void mp_image_params_restore_dovi_mapping(struct mp_image_params *params)
         params->color.hdr.max_pq_y = params->color.hdr.avg_pq_y = 0;
 }
 
+bool mp_image_convert_dovi_to_p81(struct mp_image *image)
+{
+#if HAVE_DOVI_METADATA_P81 && defined(PL_HAVE_LAV_DOLBY_VISION)
+    for (int i = 0; i < image->num_ff_side_data; i++) {
+        struct mp_ff_side_data *sd = &image->ff_side_data[i];
+        if (sd->type != AV_FRAME_DATA_DOVI_METADATA)
+            continue;
+        AVBufferRef *metadata = av_buffer_ref(sd->buf);
+        AVBufferRef *mapped = av_buffer_alloc(sizeof(struct pl_dovi_metadata));
+        if (!metadata || !mapped || av_buffer_make_writable(&metadata) < 0 ||
+            av_dovi_metadata_convert_to_p81((AVDOVIMetadata *)metadata->data) < 0) {
+            av_buffer_unref(&metadata);
+            av_buffer_unref(&mapped);
+            return false;
+        }
+        av_buffer_unref(&sd->buf);
+        sd->buf = metadata;
+        av_buffer_unref(&image->dovi);
+        image->dovi = mapped;
+        mp_image_params_restore_dovi_mapping(&image->params);
+        pl_map_avdovi_metadata(&image->params.color, &image->params.repr,
+                               (void *)mapped->data, (void *)metadata->data);
+        image->params.dovi_fel_p81 = true;
+        return true;
+    }
+#endif
+    return false;
+}
+
 // Set most image parameters, but not image format or size.
 // Display size is used to set the PAR.
 void mp_image_set_attributes(struct mp_image *image,

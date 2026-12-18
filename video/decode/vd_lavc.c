@@ -283,7 +283,7 @@ typedef struct lavc_ctx {
     bool hwdec_failed;
     bool hwdec_notified;
     bool force_eof;
-    int wait_for_keyframe; // max number of frames to wait for keyframe after reset
+    int wait_for_keyframe;
 
     bool intra_only;
     int framedrop_flags;
@@ -1440,7 +1440,9 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
 
     prepare_decoding(vd);
 
-    if (ctx->wait_for_keyframe > 0 && pkt) {
+    // The EL decoder handles its own random access and needs parameter-set
+    // packets even when the demuxer has not marked them as keyframes.
+    if (ctx->wait_for_keyframe > 0 && pkt && ctx->hwdec_role != HWDEC_ROLE_DOVI_EL) {
         if (!pkt->keyframe && !ctx->intra_only) {
             MP_DBG(vd, "Waiting for keyframe after reinit (dropping frame).\n");
             ctx->wait_for_keyframe--;
@@ -1670,9 +1672,6 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
         *(char **)arg = ctx->use_hwdec ? ctx->hwdec.method_name : NULL;
         return CONTROL_TRUE;
     }
-    case VDCTRL_GET_SELECTED_HWDEC:
-        *(char **)arg = ctx->use_hwdec ? ctx->hwdec.method_name : NULL;
-        return CONTROL_TRUE;
     case VDCTRL_GET_CODEC_NAME:
         if (!ctx->avctx)
             return CONTROL_FALSE;

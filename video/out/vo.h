@@ -573,6 +573,7 @@ struct vo {
     bool has_peak_detect_values;
     // Whether the current video is being submitted through the dual-decoder FEL path.
     bool dovi_fel_active;
+    bool dovi_fel_p81;
     uint64_t dovi_fel_frames;
     // Target display parameters (VO is responsible for re-/setting)
     struct mp_image_params *target_params;

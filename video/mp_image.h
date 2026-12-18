@@ -66,6 +66,7 @@ struct mp_image_params {
     // Flags for f_enhancement_pair.c to not inherit flags from EL.
     bool no_dovi;
     bool no_enhancement_layer;
+    bool dovi_fel_p81;
 };
 
 /* Memory management:
@@ -196,6 +197,7 @@ void mp_image_params_update_dynamic(struct mp_image_params *dst,
                                     const struct mp_image_params *src,
                                     bool has_peak_detect_values);
 void mp_image_params_restore_dovi_mapping(struct mp_image_params *params);
+bool mp_image_convert_dovi_to_p81(struct mp_image *image);
 
 void mp_image_params_get_dsize(const struct mp_image_params *p,
                                int *d_w, int *d_h);

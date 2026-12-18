@@ -140,6 +140,7 @@ const struct m_sub_options demux_conf = {
             {"p81", DEMUX_DOVI_PROFILE7_P81},
             {"auto", DEMUX_DOVI_PROFILE7_AUTO},
             {"auto-hdr10", DEMUX_DOVI_PROFILE7_AUTO_HDR10})},
+        {"demuxer-dovi-hdr10plus", OPT_BOOL(dovi_hdr10plus)},
         {0}
     },
     .size = sizeof(struct demux_opts),

@@ -72,10 +72,12 @@ enum mp_android_dovi_decoder_support {
     MP_ANDROID_DOVI_P81 = 1 << 1,
     MP_ANDROID_HEVC_MAIN10 = 1 << 2,
     MP_ANDROID_FEL_MAIN10 = 1 << 3,
+    MP_ANDROID_HEVC_HDR10PLUS = 1 << 4,
+    MP_ANDROID_AV1_HDR10PLUS = 1 << 5,
 };
 
 int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
-                                double fps);
+                                double fps, int hdr10plus_format, char **hdr10plus_name);
 
 /*
  * Convert a jstring to its utf characters equivalent.

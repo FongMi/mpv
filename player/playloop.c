@@ -243,9 +243,10 @@ void reset_playback_state(struct MPContext *mpctx)
 {
     if (mpctx->video_out)
         vo_prepare_decoder_flush(mpctx->video_out);
+    // Release queued video frames before a decoder can reopen the same Surface.
+    reset_video_state(mpctx);
     mp_filter_reset(mpctx->filter_root);
 
-    reset_video_state(mpctx);
     reset_audio_state(mpctx);
     reset_subtitle_state(mpctx);
 
@@ -442,6 +443,12 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
                 mp_decoder_wrapper_set_start_pts(dec, mpctx->hrseek_pts);
         }
     }
+
+    if (mpctx->vo_chain && mpctx->shown_vframes > 0 && play_dir > 0 &&
+        opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+        track_requires_android_dovi_fel(mpctx, mpctx->vo_chain->track))
+        mp_output_chain_begin_fel_seek(mpctx->vo_chain->filter,
+                                       hr_seek ? mpctx->hrseek_pts : MP_NOPTS_VALUE);
 
     if (mpctx->stop_play == AT_END_OF_FILE)
         mpctx->stop_play = KEEP_PLAYING;

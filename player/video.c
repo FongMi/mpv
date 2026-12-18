@@ -132,6 +132,7 @@ void reset_video_state(struct MPContext *mpctx)
 {
     if (mpctx->vo_chain) {
         vo_chain_reset_state(mpctx->vo_chain);
+        mpctx->vo_chain->dovi_fel_wait_deadline = 0;
         struct track *t = mpctx->vo_chain->track;
         if (t && t->dec)
             mp_decoder_wrapper_set_play_dir(t->dec, mpctx->play_dir);
@@ -249,7 +250,7 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
         }
         MP_VERBOSE(mpctx, "Profile 7 FEL requested=%s demux=preserve BL stream=%d\n",
                    auto_fel ? "auto" : "require", track->stream->index);
-        mp_output_chain_require_dovi_fel(track->vo_c->filter);
+        mp_output_chain_require_dovi_fel(track->vo_c->filter, auto_fel);
     }
 #endif
 
@@ -291,24 +292,34 @@ static bool is_android_dolby_vision_direct_output_active(struct MPContext *mpctx
     return mpctx->video_out && mpctx->video_out->extra.native_dovi_sink;
 }
 
-static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
+static bool retry_android_dovi_p7(struct MPContext *mpctx, struct track *track,
+                                 const char *reason)
 {
-    if (!track || !track->stream)
+    if (!track || !track->stream || !track->stream->codec)
         return false;
-    bool native_only = track->stream->prefer_android_dovi_p7 &&
-                       !track->stream->try_android_dovi_fel;
-    if (mpctx->opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_AUTO ||
-        (!track_requires_android_dovi_fel(mpctx, track) && !native_only) ||
+    const struct mp_codec_params *codec = track->stream->codec;
+    bool native_only = codec->prefer_android_dovi_p7 &&
+                       !codec->try_android_dovi_fel;
+    bool dual_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+                    track_requires_android_dovi_fel(mpctx, track);
+    if ((!dual_fel && !native_only) ||
         !mpctx->playing || mpctx->playlist->current != mpctx->playing ||
         !mpctx->demuxer || track->demuxer != mpctx->demuxer ||
         !mpctx->demuxer->seekable || mpctx->stop_play)
         return false;
 
+    // Closing an fdclose stream consumes the descriptor needed for a reopen.
+    const char *url = mpctx->stream_open_filename;
+    if (url && strncmp(url, "fdclose://", sizeof("fdclose://") - 1) == 0)
+        return false;
+
     MP_WARN(mpctx, "Profile 7 playback failed; reopening with the configured "
-                   "Dolby Vision demux policy.\n");
-    mpctx->android_dovi_fel_retry_entry = mpctx->playing->id;
-    mpctx->android_dovi_fel_retry_pts = mpctx->shown_vframes > 0
+                   "Dolby Vision demux policy (%s).\n", reason);
+    mpctx->android_dovi_p7_retry_entry = mpctx->playing->id;
+    mpctx->android_dovi_p7_retry_pts = mpctx->shown_vframes > 0
         ? get_current_time(mpctx) : MP_NOPTS_VALUE;
+    if (dual_fel)
+        mpctx->android_dovi_p7_retry_reason = reason;
     mpctx->playing->reloading = true;
     mpctx->stop_play = PT_CURRENT_ENTRY;
     mp_wakeup_core(mpctx);
@@ -318,8 +329,9 @@ static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
 static void handle_video_init_failure(struct MPContext *mpctx,
                                       struct track *track)
 {
-    if ((mpctx->stop_play == PT_CURRENT_ENTRY && mpctx->android_dovi_fel_retry_entry) ||
-        retry_android_dovi_fel(mpctx, track))
+    if ((mpctx->stop_play == PT_CURRENT_ENTRY &&
+         mpctx->android_dovi_p7_retry_entry) ||
+        retry_android_dovi_p7(mpctx, track, "Video initialization failed"))
         return;
     if (!mpctx->stop_play && track_requires_android_dovi_fel(mpctx, track)) {
         mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
@@ -579,7 +591,7 @@ static struct vo *init_video_out_for_track(struct MPContext *mpctx,
             return vo;
         MP_WARN(mpctx, "Direct Dolby Vision output is unavailable; "
                        "falling back to the configured video output.\n");
-        if (retry_android_dovi_fel(mpctx, track))
+        if (retry_android_dovi_p7(mpctx, track, "Native Dolby Vision output unavailable"))
             return NULL;
         mpctx->android_dolby_vision_direct_failed_track = track;
     }
@@ -1041,7 +1053,7 @@ static bool fallback_from_android_dolby_vision_direct(
         !should_use_android_dolby_vision_direct_output(mpctx, track))
         return false;
 
-    if (retry_android_dovi_fel(mpctx, track))
+    if (retry_android_dovi_p7(mpctx, track, "Native Dolby Vision output failed"))
         return true;
 
     MP_WARN(mpctx, "Direct Dolby Vision output failed; retrying this track "
@@ -1525,6 +1537,35 @@ static void apply_video_crop(struct MPContext *mpctx, struct vo *vo)
     }
 }
 
+static bool dovi_fel_wait_expired(struct MPContext *mpctx, struct vo_chain *vo_c)
+{
+    unsigned int paired;
+    if (mpctx->opts->pause ||
+        !mp_output_chain_waiting_for_el(vo_c->filter, &paired)) {
+        vo_c->dovi_fel_wait_deadline = 0;
+        return false;
+    }
+
+    struct demux_reader_state state;
+    demux_get_reader_state(vo_c->track->demuxer, &state);
+    // An empty EL queue alone also raises underrun. Suspend the deadline only
+    // when the demuxer has no forward input, not while other packets are ready.
+    if (state.underrun && !state.fw_bytes) {
+        vo_c->dovi_fel_wait_deadline = 0;
+        return false;
+    }
+
+    double now = mp_time_sec();
+    if (!vo_c->dovi_fel_wait_deadline || vo_c->dovi_fel_pairs != paired) {
+        vo_c->dovi_fel_wait_deadline = now + 5;
+        vo_c->dovi_fel_pairs = paired;
+    }
+    if (now >= vo_c->dovi_fel_wait_deadline)
+        return !mp_output_chain_recover_fel_gap(vo_c->filter);
+    mp_set_timeout(mpctx, vo_c->dovi_fel_wait_deadline - now);
+    return false;
+}
+
 void write_video(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -1534,10 +1575,15 @@ void write_video(struct MPContext *mpctx)
     struct track *track = mpctx->vo_chain->track;
     struct vo_chain *vo_c = mpctx->vo_chain;
     struct vo *vo = vo_c->vo;
+    const char *fel_failure = "Video output failed";
 
     bool require_fel = track_requires_android_dovi_fel(mpctx, track);
-    if (vo_c->filter->failed_dovi_fel)
+    if (vo_c->filter->failed_dovi_fel) {
+        fel_failure = mp_output_chain_get_dovi_fel_failure(vo_c->filter);
         goto error;
+    }
+    if (opts->pause)
+        vo_c->dovi_fel_wait_deadline = 0;
     if (vo_query_backend_error(vo)) {
         if (require_fel || is_android_direct_output_active(mpctx))
             goto error;
@@ -1555,8 +1601,13 @@ void write_video(struct MPContext *mpctx)
     if (mpctx->video_status == STATUS_READY)
         return;
 
-    if (mpctx->paused && mpctx->video_status >= STATUS_READY)
+    if (mpctx->paused && mpctx->video_status >= STATUS_READY) {
+        if (require_fel && dovi_fel_wait_expired(mpctx, vo_c)) {
+            fel_failure = "Timed out waiting for enhancement layer";
+            goto error;
+        }
         return;
+    }
 
     // Once the chain reached EOF nothing is read from it again.
     bool logical_eof = false;
@@ -1570,6 +1621,10 @@ void write_video(struct MPContext *mpctx)
         goto error;
 
     if (r == VD_WAIT) {
+        if (require_fel && dovi_fel_wait_expired(mpctx, vo_c)) {
+            fel_failure = "Timed out waiting for enhancement layer";
+            goto error;
+        }
         // Heuristic to detect underruns.
         if (mpctx->video_status == STATUS_PLAYING && !vo_still_displaying(vo) &&
             !vo_c->underrun_signaled)
@@ -1580,15 +1635,20 @@ void write_video(struct MPContext *mpctx)
         // Demuxer will wake us up for more packets to decode.
         return;
     }
+    vo_c->dovi_fel_wait_deadline = 0;
 
     if (r == VD_EOF) {
-        if (vo_c->filter->failed_dovi_fel)
+        if (vo_c->filter->failed_dovi_fel) {
+            fel_failure = mp_output_chain_get_dovi_fel_failure(vo_c->filter);
             goto error;
+        }
         if (!require_fel && check_for_hwdec_fallback(mpctx))
             return;
         if (check_for_forced_eof(mpctx)) {
-            if (require_fel)
+            if (require_fel) {
+                fel_failure = "Video decoder stopped";
                 goto error;
+            }
             if (fallback_from_android_dolby_vision_direct(mpctx, track))
                 return;
             uninit_video_chain(mpctx);
@@ -1832,9 +1892,9 @@ void write_video(struct MPContext *mpctx)
 
 error:
     if (require_fel) {
-        if (retry_android_dovi_fel(mpctx, track))
+        if (retry_android_dovi_p7(mpctx, track, fel_failure))
             return;
-        MP_ERR(mpctx, "Required Profile 7 FEL playback failed.\n");
+        MP_ERR(mpctx, "Required Profile 7 FEL playback failed: %s.\n", fel_failure);
         mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
         mpctx->stop_play = PT_ERROR;
     } else if (fallback_from_android_dolby_vision_direct(mpctx, track)) {

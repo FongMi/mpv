@@ -109,6 +109,7 @@ sources = files(
     'demux/demux_playlist.c',
     'demux/demux_raw.c',
     'demux/demux_timeline.c',
+    'demux/dovi_packet_pair.c',
     'demux/dovi_split.c',
     'demux/ebml.c',
     'demux/packet.c',
@@ -501,6 +502,11 @@ else
 endif
 
 features += {'android': host_machine.system() == 'android'}
+features += {'dovi-metadata-p81': features['android'] and
+    cc.has_header_symbol('libplacebo/config.h', 'PL_HAVE_DOVI', dependencies: libplacebo) and
+    cc.has_function('av_dovi_metadata_convert_to_p81',
+                    prefix: '#include <libavutil/dovi_meta.h>',
+                    dependencies: libavutil)}
 if features['android']
     dependencies += [cc.find_library('android'), cc.find_library('EGL'),
                      cc.find_library('GLESv2')]

@@ -3395,6 +3395,20 @@ static int mp_property_dovi_fel_active(void *ctx, struct m_property *p, int acti
     return m_property_bool_ro(action, arg, get_dovi_fel_state(ctx, NULL));
 }
 
+static int mp_property_dovi_fel_p81_active(void *ctx, struct m_property *p,
+                                           int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct vo *vo = mpctx->video_out;
+    bool active = false;
+    if (vo) {
+        mp_mutex_lock(&vo->params_mutex);
+        active = vo->dovi_fel_p81;
+        mp_mutex_unlock(&vo->params_mutex);
+    }
+    return m_property_bool_ro(action, arg, active);
+}
+
 static int mp_property_dovi_fel_info(void *ctx, struct m_property *p, int action,
                                     void *arg)
 {
@@ -3436,6 +3450,16 @@ static int mp_property_perf_info(void *ctx, struct m_property *p, int action,
     }
     }
     return M_PROPERTY_NOT_IMPLEMENTED;
+}
+
+static int mp_property_dovi_fel_fallback_reason(void *ctx, struct m_property *p,
+                                               int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    const char *reason = mpctx->android_dovi_p7_retry_reason;
+    if (!reason && action != M_PROPERTY_GET_TYPE)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_strdup_ro(action, arg, reason);
 }
 
 static int mp_property_vo(void *ctx, struct m_property *p, int action, void *arg)
@@ -5213,7 +5237,9 @@ static const struct m_property mp_properties_base[] = {
     {"vo-passes", mp_property_vo_passes},
     {"motion-interpolation-info", mp_property_motion_info},
     {"dolby-vision-fel-active", mp_property_dovi_fel_active},
+    {"dolby-vision-fel-p81-active", mp_property_dovi_fel_p81_active},
     {"dolby-vision-fel-info", mp_property_dovi_fel_info},
+    {"dolby-vision-fel-fallback-reason", mp_property_dovi_fel_fallback_reason},
     {"perf-info", mp_property_perf_info},
     {"current-vo", mp_property_vo},
     {"current-gpu-context", mp_property_gpu_context},
@@ -5362,7 +5388,8 @@ static const char *const *const mp_event_property_change[] = {
       "vf-metadata", "af-metadata", "sub-start", "sub-end", "secondary-sub-start",
       "secondary-sub-end", "sub-lines", "secondary-sub-lines", "video-out-params",
       "video-dec-params", "video-params", "deinterlace-active", "video-target-params",
-      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info"),
+      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
+      "dolby-vision-fel-fallback-reason"),
     E(MP_EVENT_DURATION_UPDATE, "duration", "hls-ad-timeline"),
     E(MPV_EVENT_VIDEO_RECONFIG, "video-out-params", "video-params",
       "video-format", "video-codec", "video-bitrate", "dwidth", "dheight",
@@ -5370,7 +5397,8 @@ static const char *const *const mp_event_property_change[] = {
       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
       "window-id", "track-list", "current-tracks", "current-window-scale",
       "android-video-surface-transform-active", "android-video-surface-frame",
-      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info"),
+      "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
+      "dolby-vision-fel-fallback-reason"),
     E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
       "samplerate", "channels", "audio", "volume", "volume-gain", "mute",
       "current-ao", "audio-codec-name", "audio-params", "track-list", "current-tracks",

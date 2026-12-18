@@ -123,6 +123,7 @@ struct priv {
     double fps;
     int play_dir;
     bool frame_dovi_fel;
+    bool frame_dovi_p81;
     uint64_t frame_fel_id, last_fel_frame_id;
 };
 
@@ -130,6 +131,7 @@ struct vo {
     void *priv;
     int params_mutex;
     bool dovi_fel_active;
+    bool dovi_fel_p81;
     uint64_t dovi_fel_frames;
 };
 
@@ -195,27 +197,27 @@ int main(void)
 
     CHECK(ra_hwdec_get_for_image(&ctx, &bl) == &bl_endpoint);
     CHECK(ra_hwdec_get_for_image(&ctx, &el) == &el_endpoint);
-    CHECK(valid_fel_pair(&bl, &el));
+    CHECK(valid_fel_surfaces(&bl, &el));
     el.hw_device_ref = &retired_ref;
     CHECK(!ra_hwdec_get_for_image(&ctx, &el));
     el.hw_device_ref = &bl_ref;
-    CHECK(!valid_fel_pair(&bl, &el));
+    CHECK(!valid_fel_surfaces(&bl, &el));
     el.hw_device_ref = 0;
-    CHECK(!valid_fel_pair(&bl, &el));
+    CHECK(!valid_fel_surfaces(&bl, &el));
     CHECK(!ra_hwdec_get_for_image(&ctx, &el));
     ctx.num_hwdecs++;
     CHECK(ra_hwdec_get_for_image(&ctx, &el) == &ordinary_endpoint);
     el.hw_device_ref = &el_frame_ref;
     el.w += 2;
-    CHECK(!valid_fel_pair(&bl, &el));
+    CHECK(!valid_fel_surfaces(&bl, &el));
     el.w = bl.w;
     el.h = bl.h;
-    CHECK(valid_fel_pair(&bl, &el));
+    CHECK(valid_fel_surfaces(&bl, &el));
     el.fields = MP_IMGFIELD_INTERLACED;
-    CHECK(!valid_fel_pair(&bl, &el));
+    CHECK(!valid_fel_surfaces(&bl, &el));
     el.fields = 0;
-    bl.dovi = 0;
-    CHECK(!valid_fel_pair(&bl, &el));
+    bl.params.no_dovi = true;
+    CHECK(!valid_fel_surfaces(&bl, &el));
 
     struct priv decoder = {0};
     struct mp_frame video = {.type = MP_FRAME_VIDEO, .data = &bl};
@@ -297,7 +299,13 @@ int main(void)
     publish_dovi_fel_info(&vo, true);
     CHECK(vo.dovi_fel_frames == 2);
     renderer.frame_dovi_fel = false;
+    renderer.frame_dovi_p81 = true;
     publish_dovi_fel_info(&vo, true);
-    CHECK(!vo.dovi_fel_active && vo.dovi_fel_frames == 2);
+    CHECK(!vo.dovi_fel_active && vo.dovi_fel_p81 && vo.dovi_fel_frames == 2);
+    renderer.frame_dovi_p81 = false;
+    renderer.frame_dovi_fel = true;
+    renderer.frame_fel_id = 10;
+    publish_dovi_fel_info(&vo, true);
+    CHECK(vo.dovi_fel_active && !vo.dovi_fel_p81 && vo.dovi_fel_frames == 3);
     return 0;
 }
