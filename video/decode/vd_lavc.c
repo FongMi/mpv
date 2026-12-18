@@ -1670,9 +1670,6 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
         *(char **)arg = ctx->use_hwdec ? ctx->hwdec.method_name : NULL;
         return CONTROL_TRUE;
     }
-    case VDCTRL_GET_SELECTED_HWDEC:
-        *(char **)arg = ctx->use_hwdec ? ctx->hwdec.method_name : NULL;
-        return CONTROL_TRUE;
     case VDCTRL_GET_CODEC_NAME:
         if (!ctx->avctx)
             return CONTROL_FALSE;
