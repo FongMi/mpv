@@ -1932,17 +1932,18 @@ bool track_requires_android_dovi_fel(struct MPContext *mpctx,
                                      struct track *track)
 {
 #if HAVE_ANDROID
-    if (!track || !track->stream)
+    if (!track || !track->stream || !track->stream->codec)
         return false;
+    const struct mp_codec_params *codec = track->stream->codec;
     int mode = mpctx->opts->vo->android_dovi_fel;
     if (mode == ANDROID_DOVI_FEL_AUTO)
-        return track->stream->try_android_dovi_fel &&
-               (!track->stream->prefer_android_dovi_p7 ||
+        return codec->try_android_dovi_fel &&
+               (!codec->prefer_android_dovi_p7 ||
                 mpctx->android_dolby_vision_direct_failed_track == track);
     if (mode != ANDROID_DOVI_FEL_REQUIRE)
         return false;
     struct sh_stream *el = sh_stream_dependent_sibling(track->stream);
-    return mp_codec_params_source_dv_profile(track->stream->codec) == 7 ||
+    return mp_codec_params_source_dv_profile(codec) == 7 ||
            mp_codec_params_source_dv_profile(el ? el->codec : NULL) == 7;
 #else
     return false;

@@ -292,10 +292,11 @@ static bool is_android_dolby_vision_direct_output_active(struct MPContext *mpctx
 
 static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
 {
-    if (!track || !track->stream)
+    if (!track || !track->stream || !track->stream->codec)
         return false;
-    bool native_only = track->stream->prefer_android_dovi_p7 &&
-                       !track->stream->try_android_dovi_fel;
+    const struct mp_codec_params *codec = track->stream->codec;
+    bool native_only = codec->prefer_android_dovi_p7 &&
+                       !codec->try_android_dovi_fel;
     if (mpctx->opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_AUTO ||
         (!track_requires_android_dovi_fel(mpctx, track) && !native_only) ||
         !mpctx->playing || mpctx->playlist->current != mpctx->playing ||

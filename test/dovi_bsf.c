@@ -77,6 +77,8 @@ typedef struct AVPacket AVPacket;
 struct mp_codec_params {
     bool dv_el_present;
     bool dovi_p7_no_mediacodec_copy;
+    bool try_android_dovi_fel;
+    bool prefer_android_dovi_p7;
     AVCodecParameters *lav_codecpar;
     int disp_w, disp_h;
     double fps;
@@ -84,12 +86,12 @@ struct mp_codec_params {
 struct sh_stream {
     struct mp_codec_params *codec;
     struct sh_stream *el;
-    bool try_android_dovi_fel;
-    bool prefer_android_dovi_p7;
 };
 struct demux_opts { int dovi_profile7_mode; };
+struct demuxer_params { bool seekable_by_parent; };
 struct demuxer {
     struct demux_opts *opts;
+    struct demuxer_params *params;
     int android_support;
     bool seekable;
     int dovi_fel_policy;
@@ -288,8 +290,8 @@ static void check_fel_auto(void)
         struct sh_stream bl = {.codec = &codec, .el = cases[i].separate ? &el : NULL};
         assert(mp_dovi_profile7_mode_for_stream(&demux, &bl, cases[i].interleaved,
                                                NULL) == cases[i].expected);
-        assert(bl.try_android_dovi_fel == cases[i].fel);
-        assert(bl.prefer_android_dovi_p7 == cases[i].native);
+        assert(codec.try_android_dovi_fel == cases[i].fel);
+        assert(codec.prefer_android_dovi_p7 == cases[i].native);
         assert(codec.dovi_p7_no_mediacodec_copy ==
                (cases[i].policy != none && cases[i].requested != hdr10 &&
                 cases[i].requested != conversion));
@@ -314,16 +316,48 @@ static void check_fel_auto_without_ffmpeg_support(void)
     mock_fel_option = false;
     assert(mp_dovi_profile7_mode_for_stream(&demuxer, &bl, true, NULL) ==
            DEMUX_DOVI_PROFILE7_P81);
-    assert(!bl.try_android_dovi_fel && codec.dovi_p7_no_mediacodec_copy);
+    assert(!codec.try_android_dovi_fel && codec.dovi_p7_no_mediacodec_copy);
     checks++;
 
     demuxer.android_support = MP_ANDROID_DOVI_P7 | MP_ANDROID_HEVC_MAIN10 | MP_ANDROID_FEL_MAIN10;
     demuxer.dovi_fel_policy = DEMUX_DOVI_FEL_TRY_NATIVE;
     assert(mp_dovi_profile7_mode_for_stream(&demuxer, &bl, true, NULL) ==
            DEMUX_DOVI_PROFILE7_PRESERVE);
-    assert(!bl.try_android_dovi_fel && bl.prefer_android_dovi_p7);
+    assert(!codec.try_android_dovi_fel && codec.prefer_android_dovi_p7);
     checks++;
     mock_fel_option = true;
+}
+
+static void check_disc_fel_auto(void)
+{
+    struct demux_opts opts = {.dovi_profile7_mode = DEMUX_DOVI_PROFILE7_AUTO_HDR10};
+    struct demuxer_params params = {.seekable_by_parent = true};
+    struct demuxer demux = {
+        .opts = &opts, .params = &params, .log = &demux,
+        .android_support = MP_ANDROID_HEVC_MAIN10 | MP_ANDROID_FEL_MAIN10,
+        .dovi_fel_policy = DEMUX_DOVI_FEL_TRY_GPU,
+    };
+    struct mp_codec_params codec = {.disp_w = 3840, .disp_h = 2160, .fps = 24};
+    struct sh_stream el = {0};
+    struct sh_stream bl = {.codec = &codec, .el = &el};
+    assert(mp_dovi_profile7_mode_for_stream(&demux, &bl, false, NULL) ==
+           DEMUX_DOVI_PROFILE7_PRESERVE);
+    assert(codec.try_android_dovi_fel && !codec.prefer_android_dovi_p7);
+    checks++;
+
+    codec.try_android_dovi_fel = false;
+    params.seekable_by_parent = false;
+    assert(mp_dovi_profile7_mode_for_stream(&demux, &bl, false, NULL) ==
+           DEMUX_DOVI_PROFILE7_HDR10);
+    assert(!codec.try_android_dovi_fel);
+    checks++;
+
+    params.seekable_by_parent = true;
+    demux.dovi_fel_policy = DEMUX_DOVI_FEL_COMPATIBLE;
+    assert(mp_dovi_profile7_mode_for_stream(&demux, &bl, false, NULL) ==
+           DEMUX_DOVI_PROFILE7_HDR10);
+    assert(!codec.try_android_dovi_fel);
+    checks++;
 }
 
 static void check(int requested, bool auto_mode, bool hdr10, bool enhancement,
@@ -452,6 +486,7 @@ int main(void)
           AVERROR_INVALIDDATA, 0, 0, 0, 1);
     check_fel_auto();
     check_fel_auto_without_ffmpeg_support();
+    check_disc_fel_auto();
     check_separate_el_config();
     printf("Dolby Vision BSF initialization and mode selection: "
            "%d cases passed\n",

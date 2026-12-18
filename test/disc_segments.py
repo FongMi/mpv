@@ -24,7 +24,7 @@ def generate(root, output):
                  "sync_dvd_stream", "selected_dvd_audio", "queue_dvd_sub_aliases",
                  "register_declared_streams", "reset_segments", "seg_by_id",
                  "find_segment", "segment_has_stream", "apply_presence",
-                 "map_packet", "sync_streams", "deliver_dvd_sub",
+                 "map_packet", "sync_streams", "open_slave", "deliver_dvd_sub",
                  "sync_initial_edition"):
         functions += function(source, name)
     output.write_text(functions, encoding="utf-8")

@@ -69,8 +69,6 @@ struct sh_stream {
     bool default_track;         // container default track flag
     bool forced_track;          // container forced track flag
     bool dependent_track;       // container dependent track flag
-    bool try_android_dovi_fel;  // Profile 7 kept for an automatic FEL attempt
-    bool prefer_android_dovi_p7; // Try the native P7 route before Vulkan FEL
     bool visual_impaired_track; // container flag
     bool hearing_impaired_track;// container flag
     bool original_track;        // container flag
@@ -189,6 +187,8 @@ struct mp_codec_params {
     uint8_t dv_level;
     uint8_t source_dv_profile;
     uint8_t source_dv_level;
+    bool try_android_dovi_fel;   // Profile 7 kept for an automatic FEL attempt
+    bool prefer_android_dovi_p7; // Try the native P7 route before Vulkan FEL
     bool dovi_p7_no_mediacodec_copy;
     bool dv_el_present;        // BL and EL interleaved in this stream (Profile 7)
     bool dv_p7_hdr10_fallback; // Profile 7 filtered to its HDR10 base layer

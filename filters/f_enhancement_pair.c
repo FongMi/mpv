@@ -45,6 +45,7 @@ struct priv {
     bool bl_eof;
     bool el_eof;
     bool el_seen;
+    bool paired;
     bool require_fel;
     unsigned int fel_pairs;
     unsigned int mel_pairs;
@@ -219,6 +220,7 @@ static void pair_process(struct mp_filter *f)
                 p->fel_pairs++;
                 bl->enhancement_layer = el;
             }
+            p->paired = true;
             mp_pin_in_write(out, MAKE_FRAME(MP_FRAME_VIDEO, bl));
             continue;
         }
@@ -233,6 +235,13 @@ static void pair_process(struct mp_filter *f)
             return;
 
         if (p->require_fel) {
+            // After a seek, separate layers can reach their first decodable
+            // picture at different PTS. Output starts at the first pair.
+            if (!p->paired && p->num_el_pending > 0 && cmp > 0) {
+                pop_head(&p->bl_pending, &p->num_bl_pending);
+                mp_filter_internal_mark_progress(f);
+                continue;
+            }
             MP_ERR(f, "Profile 7 FEL residual missing at PTS %.6f\n", bl->pts);
             mp_filter_internal_mark_failed(f);
             return;
@@ -261,6 +270,7 @@ static void pair_reset(struct mp_filter *f)
     p->bl_eof = false;
     p->el_eof = false;
     p->el_seen = false;
+    p->paired = false;
 }
 
 static void pair_destroy(struct mp_filter *f)

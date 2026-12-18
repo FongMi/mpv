@@ -1274,21 +1274,24 @@ local function append_dolby_vision(s, track)
     end
     local profile = track["dolby-vision-profile"]
     local source = track["source-dolby-vision-profile"] or profile
-    if not source then
+    local fel = mp.get_property_native("dolby-vision-fel-info")
+    if not source and not fel then
         return
     end
 
-    local route = format("P%d", source)
-    local fel = profile == 7 and mp.get_property_native("dolby-vision-fel-info")
-    if source == 7 and profile == 8 then
+    local route
+    if fel then
+        route = "P7 FEL · Dual MediaCodec + Vulkan"
+    elseif source == 7 and profile == 8 then
         route = "P7 → P8.1"
     elseif source == 7 and not profile then
         route = "P7 → HDR10 (BL)"
-    elseif fel then
-        route = "P7 FEL · Dual MediaCodec + Vulkan"
-    elseif track.decoder and mp.get_property_native("vo-configured") and
-           mp.get_property("current-vo") == "mediacodec_embed" then
-        route = route .. " Native (MediaCodec)"
+    else
+        route = format("P%d", source)
+        if track.decoder and mp.get_property_native("vo-configured") and
+            mp.get_property("current-vo") == "mediacodec_embed" then
+            route = route .. " Native (MediaCodec)"
+        end
     end
     append(s, route, {prefix="Dolby Vision:"})
     if fel then

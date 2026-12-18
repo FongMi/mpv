@@ -44,11 +44,11 @@ struct mp_codec_params {
     void *dovi;
     struct { int transfer; } color;
     AVCodecParameters *lav_codecpar;
+    bool try_android_dovi_fel, prefer_android_dovi_p7;
 };
 enum { ANDROID_DOVI_FEL_NO, ANDROID_DOVI_FEL_REQUIRE, ANDROID_DOVI_FEL_AUTO };
 struct sh_stream {
     struct mp_codec_params *codec;
-    bool try_android_dovi_fel, prefer_android_dovi_p7;
 };
 struct demuxer { bool seekable; };
 struct playlist_entry { int64_t id; bool reloading; };
@@ -156,7 +156,8 @@ static bool wants_android_dolby_vision_direct_output(struct MPContext *ctx,
 }
 static bool track_requires_android_dovi_fel(struct MPContext *ctx, struct track *track)
 {
-    return track && track->stream && track->stream->try_android_dovi_fel;
+    return track && track->stream && track->stream->codec &&
+           track->stream->codec->try_android_dovi_fel;
 }
 
 static bool is_android_direct_output_active(struct MPContext *ctx)
@@ -866,7 +867,8 @@ static void test_dolby_vision_fel_output(void)
         .WinID = 10, .android_osd_wid = 20, .android_dovi_fel = ANDROID_DOVI_FEL_AUTO,
     };
     struct MPOpts opts = {.vo = &vo_opts};
-    struct sh_stream stream = {.try_android_dovi_fel = true};
+    struct mp_codec_params codec = {.try_android_dovi_fel = true};
+    struct sh_stream stream = {.codec = &codec};
     struct demuxer demuxer = {.seekable = true};
     struct track track = {.stream = &stream, .demuxer = &demuxer};
     struct playlist_entry entry = {.id = 42};
@@ -878,12 +880,12 @@ static void test_dolby_vision_fel_output(void)
     ctx.video_out = init_video_out_for_track(&ctx, &track, &extra);
     assert(ctx.video_out == &output && output.extra.android_dovi_fel);
     assert(!android_video_output_changed(&ctx, &track));
-    stream.try_android_dovi_fel = false;
+    codec.try_android_dovi_fel = false;
     assert(android_video_output_changed(&ctx, &track));
     output.extra.android_dovi_fel = false;
 
     // Native-only playback can reopen the item after direct output fails.
-    stream.prefer_android_dovi_p7 = true;
+    codec.prefer_android_dovi_p7 = true;
     direct_wanted = dovi_output_init_failed = true;
     extra = (struct vo_extra){0};
     assert(!init_video_out_for_track(&ctx, &track, &extra));
