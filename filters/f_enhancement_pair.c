@@ -302,7 +302,6 @@ const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f)
 
 struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
                                              struct sh_stream *el_sh,
-                                             bool force_swdec,
                                              bool require_fel)
 {
     if (!el_sh)
@@ -316,19 +315,13 @@ struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
 
     struct priv *p = f->priv;
     p->require_fel = require_fel;
-    if (force_swdec || require_fel) {
+    if (require_fel) {
         struct mp_stream_info *parent_info = mp_filter_find_stream_info(f);
         struct mp_stream_info *info = talloc_zero(f, struct mp_stream_info);
         if (parent_info)
             *info = *parent_info;
-        info->force_swdec = force_swdec;
-        info->hwdec_role = require_fel ? HWDEC_ROLE_DOVI_EL : HWDEC_ROLE_DEFAULT;
+        info->hwdec_role = HWDEC_ROLE_DOVI_EL;
         f->stream_info = info;
-        if (force_swdec) {
-            MP_INFO(f, "Using software decoding for the Dolby Vision "
-                       "enhancement layer to avoid sharing a MediaCodec "
-                       "output surface.\n");
-        }
     }
     p->el_dec = mp_decoder_wrapper_create(f, el_sh);
     if (p->el_dec && !require_fel)

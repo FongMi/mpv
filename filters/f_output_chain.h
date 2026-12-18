@@ -104,5 +104,4 @@ struct sh_stream;
 void mp_output_chain_require_dovi_fel(struct mp_output_chain *p);
 const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c);
 void mp_output_chain_set_el_stream(struct mp_output_chain *p,
-                                   struct sh_stream *el_sh,
-                                   bool force_swdec);
+                                   struct sh_stream *el_sh);

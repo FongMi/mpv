@@ -30,8 +30,7 @@ struct sh_stream;
 // enhancement-layer (EL) stream `el_sh` via an internal mp_decoder_wrapper,
 // and attaches each decoded EL frame as `mpi->enhancement_layer` of the BL
 // frame with the matching PTS. Unmatched BL frames are forwarded unchanged
-// (BL-only fallback). `force_swdec` keeps the EL decoder off a hardware output
-// surface which cannot accept a second producer.
+// (BL-only fallback).
 //
 // `el_sh` must be a dependent sibling of the BL stream via sh_stream_group,
 // it is auto-selected by the demuxer when the BL is selected.
@@ -41,6 +40,5 @@ struct sh_stream;
 // are reported as filter failures.
 struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
                                              struct sh_stream *el_sh,
-                                             bool force_swdec,
                                              bool require_fel);
 const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f);

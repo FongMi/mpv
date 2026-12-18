@@ -207,21 +207,21 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
     enum demux_dovi_profile7_mode requested = demuxer->opts->dovi_profile7_mode;
     bool auto_hdr10 = requested == DEMUX_DOVI_PROFILE7_AUTO_HDR10;
     bool auto_mode = requested == DEMUX_DOVI_PROFILE7_AUTO || auto_hdr10;
-    bool seekable = demuxer->seekable ||
-                    (demuxer->params && demuxer->params->seekable_by_parent);
     struct mp_codec_params *codec = bl->codec;
-    if (demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_NONE &&
-        (auto_mode || requested == DEMUX_DOVI_PROFILE7_PRESERVE))
-        codec->dovi_p7_no_mediacodec_copy = true;
-    bool try_fel = (demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_GPU ||
-                    demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_NATIVE) &&
-        seekable && (auto_mode || requested == DEMUX_DOVI_PROFILE7_PRESERVE) &&
-        ((interleaved_base_and_rpu && codec->dv_el_present) ||
-         sh_stream_dependent_sibling(bl));
-    if (!auto_mode && !try_fel)
+    enum demux_dovi_fel_policy policy = demuxer->dovi_fel_policy;
+    bool managed = policy != DEMUX_DOVI_FEL_NONE;
+    if (!auto_mode && (!managed || requested != DEMUX_DOVI_PROFILE7_PRESERVE))
         return requested;
+    if (managed)
+        codec->dovi_p7_no_mediacodec_copy = true;
 
 #if HAVE_ANDROID
+    bool seekable = demuxer->seekable ||
+                    (demuxer->params && demuxer->params->seekable_by_parent);
+    bool try_fel = (policy == DEMUX_DOVI_FEL_TRY_GPU ||
+                    policy == DEMUX_DOVI_FEL_TRY_NATIVE) && seekable &&
+        ((interleaved_base_and_rpu && codec->dv_el_present) ||
+         sh_stream_dependent_sibling(bl));
     const AVCodecParameters *par = codec->lav_codecpar;
     int width = par && par->width > 0 ? par->width : codec->disp_w;
     int height = par && par->height > 0 ? par->height : codec->disp_h;
@@ -235,28 +235,21 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
                !!(support & MP_ANDROID_DOVI_P81),
                !!(support & MP_ANDROID_HEVC_MAIN10),
                !!(support & MP_ANDROID_FEL_MAIN10));
-    if (try_fel) {
-        codec->try_android_dovi_fel =
-            (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
-        codec->prefer_android_dovi_p7 = !auto_hdr10 && interleaved_base_and_rpu &&
-            demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_NATIVE &&
-            (support & MP_ANDROID_DOVI_P7);
-    }
+    codec->try_android_dovi_fel = try_fel &&
+        (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
+    bool direct = policy == DEMUX_DOVI_FEL_TRY_NATIVE ||
+                  policy == DEMUX_DOVI_FEL_NATIVE_ONLY;
+    codec->prefer_android_dovi_p7 = direct && !auto_hdr10 &&
+        interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7);
     if (codec->try_android_dovi_fel || codec->prefer_android_dovi_p7)
         return DEMUX_DOVI_PROFILE7_PRESERVE;
     if (auto_hdr10)
         return DEMUX_DOVI_PROFILE7_HDR10;
-    if (!auto_mode)
-        return requested;
-    bool legacy_auto = demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_NONE ||
-        (!seekable && demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_COMPATIBLE);
-    if (legacy_auto &&
-        interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7))
+    if (!managed && interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7))
         return DEMUX_DOVI_PROFILE7_PRESERVE;
     if (interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P81))
         return DEMUX_DOVI_PROFILE7_P81;
-    if ((support & MP_ANDROID_HEVC_MAIN10) ||
-        demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_NONE)
+    if (managed || (support & MP_ANDROID_HEVC_MAIN10))
         return DEMUX_DOVI_PROFILE7_HDR10;
 #endif
     return auto_hdr10 ? DEMUX_DOVI_PROFILE7_HDR10 : DEMUX_DOVI_PROFILE7_PRESERVE;

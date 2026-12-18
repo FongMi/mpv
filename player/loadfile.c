@@ -1481,13 +1481,20 @@ static enum demux_dovi_fel_policy dovi_fel_open_policy(struct MPContext *mpctx,
 {
     if (retry)
         return DEMUX_DOVI_FEL_COMPATIBLE;
-    // Closing a fdclose stream consumes the descriptor needed for a retry.
-    if (bstr_startswith0(bstr0(url), "fdclose://") ||
-        !android_dovi_fel_auto_enabled(mpctx))
+#if HAVE_ANDROID
+    struct mp_vo_opts *vo = mpctx->opts->vo;
+    if (vo->android_dovi_fel == ANDROID_DOVI_FEL_REQUIRE)
         return DEMUX_DOVI_FEL_NONE;
-    return mpctx->opts->vo->android_dolby_vision_output ==
-           ANDROID_DOLBY_VISION_OUTPUT_DIRECT
-        ? DEMUX_DOVI_FEL_TRY_NATIVE : DEMUX_DOVI_FEL_TRY_GPU;
+    bool direct = vo->android_dolby_vision_output ==
+                  ANDROID_DOLBY_VISION_OUTPUT_DIRECT;
+    // Closing a fdclose stream consumes the descriptor needed for a retry.
+    if (!bstr_startswith0(bstr0(url), "fdclose://") &&
+        android_dovi_fel_auto_enabled(mpctx))
+        return direct ? DEMUX_DOVI_FEL_TRY_NATIVE : DEMUX_DOVI_FEL_TRY_GPU;
+    return direct ? DEMUX_DOVI_FEL_NATIVE_ONLY : DEMUX_DOVI_FEL_COMPATIBLE;
+#else
+    return DEMUX_DOVI_FEL_NONE;
+#endif
 }
 
 bool mp_prefetch_file(struct MPContext *mpctx, int64_t id, const char *url,
@@ -1963,15 +1970,10 @@ void update_vo_chain_el_state(struct MPContext *mpctx)
         track ? sh_stream_dependent_sibling(track->stream) : NULL;
     bool use_el = el && !track_uses_dovi_p7_hdr10_fallback(track) &&
                   !is_android_direct_output_active(mpctx);
-    char *hwdec = NULL;
-    // Android zero-copy MediaCodec decoders share the VO's single output
-    // surface. Keep the dependent EL decoder off that surface.
-    bool force_el_swdec =
-        use_el && track && track->dec &&
-        !track_requires_android_dovi_fel(mpctx, track) &&
-        mp_decoder_wrapper_control(track->dec, VDCTRL_GET_SELECTED_HWDEC,
-                                   &hwdec) == CONTROL_TRUE &&
-        hwdec && strcmp(hwdec, "mediacodec") == 0;
+#if HAVE_ANDROID
+    // Only the dual MediaCodec path has an independent EL output surface.
+    use_el = use_el && track_requires_android_dovi_fel(mpctx, track);
+#endif
 
     if (el) {
         double pts = get_current_time(mpctx);
@@ -1980,8 +1982,7 @@ void update_vo_chain_el_state(struct MPContext *mpctx)
         demuxer_select_track(track->demuxer, el, pts, use_el);
     }
 
-    mp_output_chain_set_el_stream(mpctx->vo_chain->filter,
-                                  use_el ? el : NULL, force_el_swdec);
+    mp_output_chain_set_el_stream(mpctx->vo_chain->filter, use_el ? el : NULL);
 }
 
 void update_lavfi_complex(struct MPContext *mpctx)

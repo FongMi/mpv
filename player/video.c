@@ -297,8 +297,9 @@ static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
     const struct mp_codec_params *codec = track->stream->codec;
     bool native_only = codec->prefer_android_dovi_p7 &&
                        !codec->try_android_dovi_fel;
-    if (mpctx->opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_AUTO ||
-        (!track_requires_android_dovi_fel(mpctx, track) && !native_only) ||
+    bool dual_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+                    track_requires_android_dovi_fel(mpctx, track);
+    if ((!dual_fel && !native_only) ||
         !mpctx->playing || mpctx->playlist->current != mpctx->playing ||
         !mpctx->demuxer || track->demuxer != mpctx->demuxer ||
         !mpctx->demuxer->seekable || mpctx->stop_play)
