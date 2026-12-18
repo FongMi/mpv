@@ -34,7 +34,11 @@ enum track_flags {
     TRACK_FORCED = 1, TRACK_VISUAL_IMPAIRED = 2,
     TRACK_HEARING_IMPAIRED = 4, TRACK_COMMENTARY = 8,
 };
-struct mp_codec_params { const char *codec; };
+struct mp_codec_params {
+    const char *codec;
+    bool try_android_dovi_fel, prefer_android_dovi_p7, dv_p7_hdr10_fallback;
+    uint8_t dv_profile, source_dv_profile;
+};
 struct sh_stream_group { struct sh_stream **members; int num_members; };
 struct sh_stream {
     int type, index, demuxer_id, dvd_nav_logical, dvd_nav_id;
@@ -49,7 +53,15 @@ struct sh_stream {
 struct demux_packet { int stream; int64_t pos; double pts, dts; };
 struct demuxer {
     void *priv, *packet_pool, *stream;
+    void *cancel, *global;
     int edition, num_editions;
+    int stream_origin, depth, dovi_fel_policy;
+};
+struct demuxer_params {
+    char *force_format;
+    void *external_stream;
+    int stream_flags, depth, dovi_fel_policy;
+    bool seekable_by_parent;
 };
 struct stream_nav_state {
     int active_audio_id;
@@ -66,6 +78,15 @@ static int num_declared;
 static int copies;
 static int current_title;
 static struct stream_nav_state nav = {.active_audio_id = 0x80};
+static struct demuxer_params opened;
+
+static struct demuxer *demux_open_url(const char *url, struct demuxer_params *params,
+                                     void *cancel, void *global)
+{
+    assert(strcmp(url, "-") == 0);
+    opened = *params;
+    return global;
+}
 
 static char *talloc_strdup(void *ctx, const char *s)
 {
@@ -283,11 +304,54 @@ static void test_initial_edition(void)
     assert(demuxer.edition == -1);
 }
 
+static void test_bluray_fel_policy(void)
+{
+    struct priv p = {.is_bd = true};
+    struct demuxer slave = {0};
+    struct demuxer demuxer = {
+        .priv = &p, .stream = &p, .global = &slave, .stream_origin = 1,
+        .depth = 2, .dovi_fel_policy = 1,
+    };
+    assert(open_slave(&demuxer) == &slave);
+    assert(strcmp(opened.force_format, "+lavf") == 0);
+    assert(opened.external_stream == demuxer.stream && opened.depth == 3);
+    assert(opened.stream_flags == 1 && opened.seekable_by_parent);
+    assert(opened.dovi_fel_policy == demuxer.dovi_fel_policy);
+
+    struct mp_codec_params codec = {.codec = "hevc"};
+    struct sh_stream bl = {.type = STREAM_VIDEO, .demuxer_id = 0x1011, .codec = &codec};
+    inputs[0] = &bl;
+    num_inputs = 1;
+    sync_streams(&demuxer);
+    struct sh_stream *outer = p.slave_to_outer[0];
+    assert(!outer->codec->try_android_dovi_fel);
+    codec.try_android_dovi_fel = true;
+    sync_streams(&demuxer);
+    assert(p.slave_to_outer[0] == outer && outer->codec->try_android_dovi_fel);
+
+    demuxer.dovi_fel_policy = 3;
+    assert(open_slave(&demuxer) == &slave && opened.dovi_fel_policy == 3);
+    codec.try_android_dovi_fel = false;
+    codec.dv_p7_hdr10_fallback = true;
+    codec.source_dv_profile = 7;
+    sync_streams(&demuxer);
+    assert(!outer->codec->try_android_dovi_fel && outer->codec->dv_p7_hdr10_fallback);
+    assert(outer->codec->source_dv_profile == 7);
+
+    free(outer->codec);
+    free(outer);
+    free(p.ostate);
+    free(p.slave_to_outer);
+    free(p.outer_streams);
+}
+
 int main(void)
 {
     test_alias_segments();
     printf("Disc logical aliases, segment presence and mapped subtitle replay passed (%d copies).\n", copies);
     test_initial_edition();
     puts("Disc title and menu editions passed.");
+    test_bluray_fel_policy();
+    puts("Blu-ray child demuxer and published Dolby Vision policy passed.");
     return 0;
 }

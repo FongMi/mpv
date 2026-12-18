@@ -443,6 +443,12 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
         }
     }
 
+    if (mpctx->vo_chain && mpctx->shown_vframes > 0 && play_dir > 0 &&
+        opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+        track_requires_android_dovi_fel(mpctx, mpctx->vo_chain->track))
+        mp_output_chain_begin_fel_seek(mpctx->vo_chain->filter,
+                                       hr_seek ? mpctx->hrseek_pts : MP_NOPTS_VALUE);
+
     if (mpctx->stop_play == AT_END_OF_FILE)
         mpctx->stop_play = KEEP_PLAYING;
 

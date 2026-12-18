@@ -104,6 +104,7 @@ enum demux_dovi_fel_policy {
     DEMUX_DOVI_FEL_NONE,
     DEMUX_DOVI_FEL_TRY_GPU,
     DEMUX_DOVI_FEL_TRY_NATIVE,
+    DEMUX_DOVI_FEL_NATIVE_ONLY,
     DEMUX_DOVI_FEL_COMPATIBLE,
 };
 
@@ -250,6 +251,7 @@ struct demuxer_params {
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
     bool progressive_prefetch;
+    bool seekable_by_parent; // parent handles seeks without seeking this demuxer
     enum demux_dovi_fel_policy dovi_fel_policy;
     // result
     bool demuxer_failed;

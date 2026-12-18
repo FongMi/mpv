@@ -7493,7 +7493,10 @@ them.
     ``auto``
         For seekable Profile 7 input with an enhancement layer, try supported
         native output, then Vulkan FEL with independent MediaCodec decoders.
-        The Vulkan attempt selects ``gpu-next`` for that track. If the best
+        The Vulkan attempt selects ``gpu-next`` for that track. During gaps in
+        the enhancement layer, it can render the compatible base layer, using
+        Profile 8.1 when the frame has convertible Dolby Vision metadata.
+        Reconstruction resumes when the layers match again. If the best
         available route fails, reopen once at the playback position and use
         the configured demux compatibility policy. ``fdclose://`` inputs skip
         the attempt because they cannot be reopened. Explicit ``p81`` and

@@ -85,8 +85,6 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts);
 enum dec_ctrl {
     VDCTRL_FORCE_HWDEC_FALLBACK, // force software decoding fallback
     VDCTRL_GET_HWDEC,
-    // Return the selected hwdec before the first decoded frame is reported.
-    VDCTRL_GET_SELECTED_HWDEC,
     // Apply fallback-only changes without recreating an active hardware decoder.
     VDCTRL_UPDATE_HWDEC_POLICY,
     VDCTRL_REINIT,

@@ -543,13 +543,20 @@ static void sync_streams(struct demuxer *demuxer)
                 adopt_codec_params(demuxer, outer, src);
             get_ostate(p, outer)->bare = false;
         } else if (outer->type != STREAM_SUB && outer->codec && src->codec) {
-            // Codec change on a reused outer, mostly useful for BD menus, which
-            // may be MPEG-2 while the video track is H.264.
-            const char *new_codec = src->codec->codec;
-            const char *cur_codec = codec_params(p, outer)->codec;
-            if (new_codec && cur_codec && strcmp(new_codec, cur_codec) != 0) {
-                MP_VERBOSE(demuxer, "stream %d (id=0x%x) codec changed: %s -> %s\n",
-                           n, src->demuxer_id, cur_codec, new_codec);
+            // A playlist jump can change codecs or the role of an HEVC track.
+            const struct mp_codec_params *cur = codec_params(p, outer);
+            const struct mp_codec_params *next = src->codec;
+            bool dovi_changed = p->is_bd && outer->type == STREAM_VIDEO &&
+                (next->try_android_dovi_fel != cur->try_android_dovi_fel ||
+                 next->prefer_android_dovi_p7 != cur->prefer_android_dovi_p7 ||
+                 next->dv_p7_hdr10_fallback != cur->dv_p7_hdr10_fallback ||
+                 next->dv_profile != cur->dv_profile ||
+                 next->source_dv_profile != cur->source_dv_profile);
+            if (next->codec && cur->codec &&
+                (strcmp(next->codec, cur->codec) != 0 || dovi_changed))
+            {
+                MP_VERBOSE(demuxer, "stream %d (id=0x%x) parameters changed: %s -> %s\n",
+                           n, src->demuxer_id, cur->codec, next->codec);
                 adopt_codec_params(demuxer, outer, src);
             }
         }
@@ -921,6 +928,20 @@ static void d_seek(demuxer_t *demuxer, double seek_pts, int flags)
     p->seek_reinit = true;
 }
 
+static struct demuxer *open_slave(struct demuxer *demuxer)
+{
+    struct priv *p = demuxer->priv;
+    struct demuxer_params params = {
+        .force_format = p->is_cdda ? "+rawaudio" : "+lavf",
+        .external_stream = demuxer->stream,
+        .stream_flags = demuxer->stream_origin,
+        .depth = demuxer->depth + 1,
+        .seekable_by_parent = p->is_bd,
+        .dovi_fel_policy = demuxer->dovi_fel_policy,
+    };
+    return demux_open_url("-", &params, demuxer->cancel, demuxer->global);
+}
+
 static bool reopen_slave(struct demuxer *demuxer)
 {
     struct priv *p = demuxer->priv;
@@ -962,14 +983,8 @@ static bool reopen_slave(struct demuxer *demuxer)
         }
     }
 
-    struct demuxer_params params = {
-        .force_format = "+lavf",
-        .external_stream = demuxer->stream,
-        .stream_flags = demuxer->stream_origin,
-        .depth = demuxer->depth + 1,
-    };
     MP_VERBOSE(demuxer, "reopening slave demuxer\n");
-    p->slave = demux_open_url("-", &params, demuxer->cancel, demuxer->global);
+    p->slave = open_slave(demuxer);
     if (!p->slave) {
         if (demux_read_interrupted(demuxer))
             return false;
@@ -1395,13 +1410,6 @@ static int d_open(demuxer_t *demuxer, enum demux_check check)
     if (check != DEMUX_CHECK_FORCE)
         return -1;
 
-    struct demuxer_params params = {
-        .force_format = "+lavf",
-        .external_stream = demuxer->stream,
-        .stream_flags = demuxer->stream_origin,
-        .depth = demuxer->depth + 1,
-    };
-
     struct stream *cur = demuxer->stream;
     const char *sname = "";
     if (cur->info)
@@ -1414,9 +1422,6 @@ static int d_open(demuxer_t *demuxer, enum demux_check check)
                  strcmp(sname, "ifo_dvda") == 0;
     p->is_bd = strcmp(sname, "bd") == 0 ||
                strcmp(sname, "bdmv/bluray") == 0;
-
-    if (p->is_cdda)
-        params.force_format = "+rawaudio";
 
     char *t = NULL;
     stream_control(demuxer->stream, STREAM_CTRL_GET_DISC_NAME, &t);
@@ -1441,7 +1446,7 @@ static int d_open(demuxer_t *demuxer, enum demux_check check)
 
     register_declared_streams(demuxer);
 
-    p->slave = demux_open_url("-", &params, demuxer->cancel, demuxer->global);
+    p->slave = open_slave(demuxer);
     if (!p->slave)
         return -1;
 

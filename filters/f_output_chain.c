@@ -49,7 +49,7 @@ struct chain {
     // no EL is paired.
     struct mp_user_filter *el_pair;
     struct sh_stream *el_sh;
-    bool el_force_swdec;
+    bool allow_bl_fallback;
 
     struct vo *vo;
     struct ao *ao;
@@ -447,11 +447,13 @@ void mp_output_chain_set_vo(struct mp_output_chain *c, struct vo *vo)
     update_output_caps(p);
 }
 
-void mp_output_chain_require_dovi_fel(struct mp_output_chain *c)
+void mp_output_chain_require_dovi_fel(struct mp_output_chain *c,
+                                      bool allow_bl_fallback)
 {
     struct chain *p = c->f->priv;
     mp_assert(p->type == MP_OUTPUT_CHAIN_VIDEO);
     p->stream_info.hwdec_role = HWDEC_ROLE_DOVI_BL;
+    p->allow_bl_fallback = allow_bl_fallback;
 }
 
 const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c)
@@ -460,17 +462,43 @@ const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c)
     return p->el_pair ? mp_enhancement_pair_get_decoder_name(p->el_pair->f) : NULL;
 }
 
+bool mp_output_chain_waiting_for_el(struct mp_output_chain *c, unsigned int *paired)
+{
+    struct chain *p = c->f->priv;
+    return p->el_pair && mp_enhancement_pair_waiting(p->el_pair->f, paired);
+}
+
+void mp_output_chain_begin_fel_seek(struct mp_output_chain *c, double pts)
+{
+    struct chain *p = c->f->priv;
+    if (p->el_pair)
+        mp_enhancement_pair_begin_seek(p->el_pair->f, pts);
+}
+
+bool mp_output_chain_recover_fel_gap(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    return p->el_pair && mp_enhancement_pair_recover_gap(p->el_pair->f);
+}
+
+const char *mp_output_chain_get_dovi_fel_failure(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    if (!p->el_pair)
+        return "Enhancement decoder initialization failed";
+    const char *failure = mp_enhancement_pair_failure(p->el_pair->f);
+    return failure ? failure : "Enhancement pairing failed";
+}
+
 void mp_output_chain_set_el_stream(struct mp_output_chain *c,
-                                   struct sh_stream *el_sh,
-                                   bool force_swdec)
+                                   struct sh_stream *el_sh)
 {
     struct chain *p = c->f->priv;
 
     mp_assert(p->type == MP_OUTPUT_CHAIN_VIDEO);
 
     bool require_fel = p->stream_info.hwdec_role == HWDEC_ROLE_DOVI_BL;
-    if (p->el_sh == el_sh && p->el_force_swdec == force_swdec &&
-        ((!el_sh && !require_fel) || p->el_pair))
+    if (p->el_sh == el_sh && ((!el_sh && !require_fel) || p->el_pair))
         return;
 
     if (p->el_pair) {
@@ -483,14 +511,13 @@ void mp_output_chain_set_el_stream(struct mp_output_chain *c,
         talloc_free(p->el_pair->wrapper);
         p->el_pair = NULL;
         p->el_sh = NULL;
-        p->el_force_swdec = false;
     }
 
     if (el_sh) {
         struct mp_user_filter *u = create_wrapper_filter(p);
         u->name = "el_pair";
-        u->f = mp_enhancement_pair_create(u->wrapper, el_sh,
-                                          force_swdec, require_fel);
+        u->f = mp_enhancement_pair_create(u->wrapper, el_sh, require_fel,
+                                          p->allow_bl_fallback);
         if (!u->f) {
             MP_WARN(p, "Failed to set up enhancement-layer pairing.\n");
             talloc_free(u->wrapper);
@@ -498,7 +525,6 @@ void mp_output_chain_set_el_stream(struct mp_output_chain *c,
             MP_TARRAY_APPEND(p, p->post_filters, p->num_post_filters, u);
             p->el_pair = u;
             p->el_sh = el_sh;
-            p->el_force_swdec = force_swdec;
         }
     }
 

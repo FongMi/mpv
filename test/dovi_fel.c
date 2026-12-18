@@ -123,6 +123,7 @@ struct priv {
     double fps;
     int play_dir;
     bool frame_dovi_fel;
+    bool frame_dovi_p81;
     uint64_t frame_fel_id, last_fel_frame_id;
 };
 
@@ -130,6 +131,7 @@ struct vo {
     void *priv;
     int params_mutex;
     bool dovi_fel_active;
+    bool dovi_fel_p81;
     uint64_t dovi_fel_frames;
 };
 
@@ -297,7 +299,13 @@ int main(void)
     publish_dovi_fel_info(&vo, true);
     CHECK(vo.dovi_fel_frames == 2);
     renderer.frame_dovi_fel = false;
+    renderer.frame_dovi_p81 = true;
     publish_dovi_fel_info(&vo, true);
-    CHECK(!vo.dovi_fel_active && vo.dovi_fel_frames == 2);
+    CHECK(!vo.dovi_fel_active && vo.dovi_fel_p81 && vo.dovi_fel_frames == 2);
+    renderer.frame_dovi_p81 = false;
+    renderer.frame_dovi_fel = true;
+    renderer.frame_fel_id = 10;
+    publish_dovi_fel_info(&vo, true);
+    CHECK(vo.dovi_fel_active && !vo.dovi_fel_p81 && vo.dovi_fel_frames == 3);
     return 0;
 }

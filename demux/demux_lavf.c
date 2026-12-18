@@ -1495,21 +1495,32 @@ static void handle_layered_video_group(demuxer_t *demuxer, AVStreamGroup *stg)
     bl_sh->group = group;
     el_sh->group = group;
     el_sh->dependent_track = true;
-    if (el_sh->codec && el_sh->codec->dv_profile == 7)
-    {
-        enum demux_dovi_profile7_mode mode =
-            mp_dovi_profile7_mode_for_stream(demuxer, bl_sh, false, NULL);
-        if (mode != DEMUX_DOVI_PROFILE7_PRESERVE) {
-            bl_sh->codec->source_dv_profile = el_sh->codec->dv_profile;
-            bl_sh->codec->source_dv_level = el_sh->codec->dv_level;
-        }
-        if (mode == DEMUX_DOVI_PROFILE7_P81 ||
-            (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
-             demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
-            MP_INFO(demuxer, "Dolby Vision Profile 7: separate enhancement "
-                             "track; using its HDR10 base track.\n");
-            bl_sh->codec->dv_p7_hdr10_fallback = true;
-        }
+
+    struct mp_codec_params *bl_codec = bl_sh->codec;
+    const struct mp_codec_params *el_codec = el_sh->codec;
+    if (!bl_codec || !el_codec)
+        return;
+
+    // libavformat groups BDMV Profile 7 streams even without config records.
+    bool bdmv = !bl_codec->dovi && !el_codec->dovi &&
+                matches_avinputformat_name(priv, "mpegts") &&
+                bl_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
+                el_st->codecpar->codec_id == AV_CODEC_ID_HEVC;
+    if (!bdmv && el_codec->dv_profile != 7)
+        return;
+
+    enum demux_dovi_profile7_mode mode =
+        mp_dovi_profile7_mode_for_stream(demuxer, bl_sh, false, NULL);
+    if (bdmv || mode != DEMUX_DOVI_PROFILE7_PRESERVE) {
+        bl_codec->source_dv_profile = 7;
+        bl_codec->source_dv_level = bdmv ? 0 : el_codec->dv_level;
+    }
+    if (mode == DEMUX_DOVI_PROFILE7_P81 ||
+        (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
+         demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
+        MP_INFO(demuxer, "Dolby Vision Profile 7: separate enhancement "
+                         "track; using its HDR10 base track.\n");
+        bl_codec->dv_p7_hdr10_fallback = true;
     }
 }
 #endif

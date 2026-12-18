@@ -47,6 +47,7 @@ struct priv {
     struct stats_ctx *stats;
     bool frame_pending;
     bool frame_dovi_fel;
+    bool frame_dovi_p81;
     uint64_t frame_fel_id;
     uint64_t last_fel_frame_id;
 #if HAVE_ANDROID
@@ -146,7 +147,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
 
     struct mp_image_params target_params;
     bool rendered_video;
-    bool dovi_fel = frame->current && frame->current->hw_device_ref;
+    bool dovi_fel = frame->current && frame->current->hw_device_ref &&
+                    frame->current->enhancement_layer;
     uint64_t previous_fel_frames =
         dovi_fel ? mppl_video_get_dovi_fel_rendered(p->renderer) : 0;
     bool ok = mppl_video_render_frame(p->renderer, frame, &swframe, fb_depth,
@@ -157,6 +159,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
         vo_report_backend_error(vo);
     p->frame_pending = true;
     p->frame_dovi_fel = ok && !backend_error && rendered_video && dovi_fel;
+    p->frame_dovi_p81 = ok && !backend_error && rendered_video &&
+                        frame->current && frame->current->params.dovi_fel_p81;
     bool reconstructed_fel = p->frame_dovi_fel &&
         mppl_video_get_dovi_fel_rendered(p->renderer) != previous_fel_frames;
     p->frame_fel_id = reconstructed_fel ? frame->frame_id : 0;
@@ -193,13 +197,15 @@ static void publish_dovi_fel_info(struct vo *vo, bool submitted)
 {
     struct priv *p = vo->priv;
     bool active = submitted && p->frame_dovi_fel;
+    bool p81 = submitted && p->frame_dovi_p81;
     bool new_frame = active && p->frame_fel_id > p->last_fel_frame_id;
     // Only the VO thread writes this state.
-    if (active == vo->dovi_fel_active && !new_frame)
+    if (active == vo->dovi_fel_active && p81 == vo->dovi_fel_p81 && !new_frame)
         return;
 
     mp_mutex_lock(&vo->params_mutex);
     vo->dovi_fel_active = active;
+    vo->dovi_fel_p81 = p81;
     if (new_frame) {
         vo->dovi_fel_frames++;
         p->last_fel_frame_id = p->frame_fel_id;
@@ -315,6 +321,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     mp_mutex_lock(&vo->params_mutex);
     vo->target_params = NULL;
     vo->dovi_fel_active = false;
+    vo->dovi_fel_p81 = false;
     if (params)
         vo->dovi_fel_frames = 0;
     mp_mutex_unlock(&vo->params_mutex);
@@ -407,8 +414,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_RESET:
         mppl_video_reset(p->renderer);
         p->frame_dovi_fel = false;
+        p->frame_dovi_p81 = false;
         mp_mutex_lock(&vo->params_mutex);
         vo->dovi_fel_active = false;
+        vo->dovi_fel_p81 = false;
         vo->dovi_fel_frames = 0;
         mp_mutex_unlock(&vo->params_mutex);
         publish_motion_info(vo, p->renderer);

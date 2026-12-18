@@ -121,14 +121,15 @@ static int init_profile7_bsf(struct mp_dovi_split *s,
 
     bool auto_mode = s->demuxer->opts->dovi_profile7_mode ==
                      DEMUX_DOVI_PROFILE7_AUTO;
-    bool retrying = s->demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_COMPATIBLE;
+    bool require_compatible_output =
+        s->demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_COMPATIBLE;
     MP_WARN(s->demuxer, "Dolby Vision Profile 7: P8.1 conversion "
                         "unavailable (%s).\n", av_err2str(ret));
-    if (!auto_mode || hdr10_hardware_supported || retrying) {
+    if (!auto_mode || hdr10_hardware_supported || require_compatible_output) {
         s->mode = DOVI_FILTER_HDR10;
         ret = init_bsf(s, "dovi_split", "mode", "bl");
-        if (retrying || !auto_mode || (ret != AVERROR(ENOENT) &&
-                           ret != AVERROR_OPTION_NOT_FOUND))
+        if (require_compatible_output || !auto_mode ||
+            (ret != AVERROR(ENOENT) && ret != AVERROR_OPTION_NOT_FOUND))
             return ret;
     }
     if (!s->bl->codec->dv_el_present)
@@ -207,19 +208,21 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
     enum demux_dovi_profile7_mode requested = demuxer->opts->dovi_profile7_mode;
     bool auto_hdr10 = requested == DEMUX_DOVI_PROFILE7_AUTO_HDR10;
     bool auto_mode = requested == DEMUX_DOVI_PROFILE7_AUTO || auto_hdr10;
-    if (demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_NONE &&
-        (auto_mode || requested == DEMUX_DOVI_PROFILE7_PRESERVE))
-        bl->codec->dovi_p7_no_mediacodec_copy = true;
-    bool try_fel = (demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_GPU ||
-                    demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_NATIVE) &&
-        demuxer->seekable && (auto_mode || requested == DEMUX_DOVI_PROFILE7_PRESERVE) &&
-        ((interleaved_base_and_rpu && bl->codec->dv_el_present) ||
-         sh_stream_dependent_sibling(bl));
-    if (!auto_mode && !try_fel)
+    struct mp_codec_params *codec = bl->codec;
+    enum demux_dovi_fel_policy policy = demuxer->dovi_fel_policy;
+    bool managed = policy != DEMUX_DOVI_FEL_NONE;
+    if (!auto_mode && (!managed || requested != DEMUX_DOVI_PROFILE7_PRESERVE))
         return requested;
+    if (managed)
+        codec->dovi_p7_no_mediacodec_copy = true;
 
 #if HAVE_ANDROID
-    const struct mp_codec_params *codec = bl->codec;
+    bool seekable = demuxer->seekable ||
+                    (demuxer->params && demuxer->params->seekable_by_parent);
+    bool try_fel = (policy == DEMUX_DOVI_FEL_TRY_GPU ||
+                    policy == DEMUX_DOVI_FEL_TRY_NATIVE) && seekable &&
+        ((interleaved_base_and_rpu && codec->dv_el_present) ||
+         sh_stream_dependent_sibling(bl));
     const AVCodecParameters *par = codec->lav_codecpar;
     int width = par && par->width > 0 ? par->width : codec->disp_w;
     int height = par && par->height > 0 ? par->height : codec->disp_h;
@@ -233,28 +236,21 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
                !!(support & MP_ANDROID_DOVI_P81),
                !!(support & MP_ANDROID_HEVC_MAIN10),
                !!(support & MP_ANDROID_FEL_MAIN10));
-    if (try_fel) {
-        bl->try_android_dovi_fel =
-            (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
-        bl->prefer_android_dovi_p7 = !auto_hdr10 && interleaved_base_and_rpu &&
-            demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_TRY_NATIVE &&
-            (support & MP_ANDROID_DOVI_P7);
-    }
-    if (bl->try_android_dovi_fel || bl->prefer_android_dovi_p7)
+    codec->try_android_dovi_fel = try_fel &&
+        (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
+    bool prefer_native_p7 = policy == DEMUX_DOVI_FEL_TRY_NATIVE ||
+                            policy == DEMUX_DOVI_FEL_NATIVE_ONLY;
+    codec->prefer_android_dovi_p7 = prefer_native_p7 && !auto_hdr10 &&
+        interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7);
+    if (codec->try_android_dovi_fel || codec->prefer_android_dovi_p7)
         return DEMUX_DOVI_PROFILE7_PRESERVE;
     if (auto_hdr10)
         return DEMUX_DOVI_PROFILE7_HDR10;
-    if (!auto_mode)
-        return requested;
-    bool legacy_auto = demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_NONE ||
-        (!demuxer->seekable && demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_COMPATIBLE);
-    if (legacy_auto &&
-        interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7))
+    if (!managed && interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7))
         return DEMUX_DOVI_PROFILE7_PRESERVE;
     if (interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P81))
         return DEMUX_DOVI_PROFILE7_P81;
-    if ((support & MP_ANDROID_HEVC_MAIN10) ||
-        demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_NONE)
+    if (managed || (support & MP_ANDROID_HEVC_MAIN10))
         return DEMUX_DOVI_PROFILE7_HDR10;
 #endif
     return auto_hdr10 ? DEMUX_DOVI_PROFILE7_HDR10 : DEMUX_DOVI_PROFILE7_PRESERVE;
@@ -286,11 +282,8 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
                     ? "P8.1 conversion" : "HDR10 fallback");
         return NULL;
     }
-    if (requested == DEMUX_DOVI_PROFILE7_PRESERVE &&
-        !bl->codec->dv_el_present)
-    {
+    if (requested == DEMUX_DOVI_PROFILE7_PRESERVE && !bl->codec->dv_el_present)
         return NULL;
-    }
 
     struct mp_dovi_split *s = talloc_zero(demuxer, struct mp_dovi_split);
     talloc_set_destructor(s, mp_dovi_split_destructor);
@@ -460,6 +453,8 @@ static enum dovi_packet_result filter_packet(struct mp_dovi_split *s,
         return DOVI_PACKET_ERROR;
 
     demux_packet_copy_attribs(dst, src);
+    if (s->mode == DOVI_FILTER_SPLIT)
+        dst->keyframe = dst->avpacket->flags & AV_PKT_FLAG_KEY;
     dst->stream = stream;
     *out = dst;
     return DOVI_PACKET_READY;

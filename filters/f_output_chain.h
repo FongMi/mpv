@@ -101,8 +101,12 @@ bool mp_output_chain_deinterlace_active(struct mp_output_chain *p);
 // Pass el_sh=NULL to remove. No-op if the stream and decoder mode are already
 // installed.
 struct sh_stream;
-void mp_output_chain_require_dovi_fel(struct mp_output_chain *p);
+void mp_output_chain_require_dovi_fel(struct mp_output_chain *p,
+                                      bool allow_bl_fallback);
 const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c);
+bool mp_output_chain_waiting_for_el(struct mp_output_chain *c, unsigned int *paired);
+void mp_output_chain_begin_fel_seek(struct mp_output_chain *c, double pts);
+bool mp_output_chain_recover_fel_gap(struct mp_output_chain *c);
+const char *mp_output_chain_get_dovi_fel_failure(struct mp_output_chain *c);
 void mp_output_chain_set_el_stream(struct mp_output_chain *p,
-                                   struct sh_stream *el_sh,
-                                   bool force_swdec);
+                                   struct sh_stream *el_sh);

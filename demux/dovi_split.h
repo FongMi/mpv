@@ -63,7 +63,7 @@ bool mp_dovi_split_filter_base(struct mp_dovi_split *s,
 // Caller owns the returned packet. Returns NULL if the access unit contained
 // no EL NALs or on any non-fatal BSF error.
 //
-// The emitted packet inherits pts/dts/duration/keyframe from `bl_dp` so it
-// lines up with the matching BL packet for PTS-based pairing downstream.
+// The packet keeps the BL timestamps for pairing, and its keyframe flag
+// describes the extracted enhancement layer.
 struct demux_packet *mp_dovi_split_dispatch(struct mp_dovi_split *s,
                                             struct demux_packet *bl_dp);
