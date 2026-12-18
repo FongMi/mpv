@@ -1627,16 +1627,17 @@ static void check_file_prefetch(struct MPContext *mpctx, const char *url,
     mpctx->open_prefetch_global = NULL;
 }
 
-static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_fel_retry)
+static void open_demux_reentrant(struct MPContext *mpctx, bool dovi_p7_retry)
 {
     char *url = mpctx->stream_open_filename;
-    enum demux_dovi_fel_policy policy = dovi_fel_open_policy(mpctx, url, dovi_fel_retry);
+    enum demux_dovi_fel_policy policy =
+        dovi_fel_open_policy(mpctx, url, dovi_p7_retry);
 
     check_file_prefetch(mpctx, url, policy);
     if (mpctx->stop_play)
         goto cancel;
     url = mpctx->stream_open_filename;
-    policy = dovi_fel_open_policy(mpctx, url, dovi_fel_retry);
+    policy = dovi_fel_open_policy(mpctx, url, dovi_p7_retry);
 
     if (mpctx->open_active && !mpctx->open_prefetch_id) {
         bool done = atomic_load(&mpctx->open_done);
@@ -2180,10 +2181,10 @@ static void play_current_file(struct MPContext *mpctx)
     mp_assert(mpctx->playing);
     mp_assert(mpctx->playing->filename);
     mpctx->playing->reserved += 1;
-    bool dovi_fel_retry = mpctx->android_dovi_fel_retry_entry == mpctx->playing->id;
-    double dovi_fel_retry_pts = dovi_fel_retry ? mpctx->android_dovi_fel_retry_pts
-                                             : MP_NOPTS_VALUE;
-    mpctx->android_dovi_fel_retry_entry = 0;
+    bool dovi_p7_retry = mpctx->android_dovi_p7_retry_entry == mpctx->playing->id;
+    double dovi_p7_retry_pts = dovi_p7_retry
+        ? mpctx->android_dovi_p7_retry_pts : MP_NOPTS_VALUE;
+    mpctx->android_dovi_p7_retry_entry = 0;
 
     mpctx->filename = talloc_strdup(NULL, mpctx->playing->filename);
     mpctx->stream_open_filename = mpctx->filename;
@@ -2235,14 +2236,14 @@ static void play_current_file(struct MPContext *mpctx)
         goto terminate_playback;
     }
 
-    open_demux_reentrant(mpctx, dovi_fel_retry);
+    open_demux_reentrant(mpctx, dovi_p7_retry);
     if (!mpctx->stop_play && !mpctx->demuxer) {
         process_hooks(mpctx, "on_load_fail");
         if (strcmp(mpctx->stream_open_filename, mpctx->filename) != 0 &&
             !mpctx->stop_play)
         {
             mpctx->error_playing = MPV_ERROR_LOADING_FAILED;
-            open_demux_reentrant(mpctx, dovi_fel_retry);
+            open_demux_reentrant(mpctx, dovi_p7_retry);
         }
     }
     if (!mpctx->demuxer || mpctx->stop_play)
@@ -2430,15 +2431,15 @@ static void play_current_file(struct MPContext *mpctx)
 
     // (Not get_play_start_pts(), which would always trigger a seek.)
     double play_start_pts = rel_time_to_abs(mpctx, opts->play_start);
-    if (dovi_fel_retry_pts != MP_NOPTS_VALUE)
-        play_start_pts = dovi_fel_retry_pts;
+    if (dovi_p7_retry_pts != MP_NOPTS_VALUE)
+        play_start_pts = dovi_p7_retry_pts;
 
     // Backward playback -> start from end by default.
     if (play_start_pts == MP_NOPTS_VALUE && opts->play_dir < 0)
         play_start_pts = get_start_time(mpctx, -1);
 
     if (play_start_pts != MP_NOPTS_VALUE) {
-        enum seek_precision precision = dovi_fel_retry_pts != MP_NOPTS_VALUE
+        enum seek_precision precision = dovi_p7_retry_pts != MP_NOPTS_VALUE
             ? MPSEEK_EXACT : MPSEEK_DEFAULT;
         queue_seek(mpctx, MPSEEK_ABSOLUTE, play_start_pts, precision, 0);
         execute_queued_seek(mpctx);
@@ -2481,7 +2482,7 @@ terminate_playback:
     // time to uninit all, except global stuff:
     reinit_complex_filters(mpctx, true);
     uninit_audio_chain(mpctx);
-    if (mpctx->android_dovi_fel_retry_entry)
+    if (mpctx->android_dovi_p7_retry_entry)
         uninit_video_out(mpctx);
     else
         uninit_video_chain(mpctx);
@@ -2544,7 +2545,7 @@ terminate_playback:
     // Note that error_playing is meaningless in these cases.
     case PT_CURRENT_ENTRY:
         end_event.reason = current && current == mpctx->playing &&
-                           current->id == mpctx->android_dovi_fel_retry_entry
+                           current->id == mpctx->android_dovi_p7_retry_entry
             ? MPV_END_FILE_REASON_RELOAD : MPV_END_FILE_REASON_STOP;
         break;
     case PT_NEXT_ENTRY:

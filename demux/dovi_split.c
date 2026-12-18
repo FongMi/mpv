@@ -121,14 +121,15 @@ static int init_profile7_bsf(struct mp_dovi_split *s,
 
     bool auto_mode = s->demuxer->opts->dovi_profile7_mode ==
                      DEMUX_DOVI_PROFILE7_AUTO;
-    bool retrying = s->demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_COMPATIBLE;
+    bool require_compatible_output =
+        s->demuxer->dovi_fel_policy == DEMUX_DOVI_FEL_COMPATIBLE;
     MP_WARN(s->demuxer, "Dolby Vision Profile 7: P8.1 conversion "
                         "unavailable (%s).\n", av_err2str(ret));
-    if (!auto_mode || hdr10_hardware_supported || retrying) {
+    if (!auto_mode || hdr10_hardware_supported || require_compatible_output) {
         s->mode = DOVI_FILTER_HDR10;
         ret = init_bsf(s, "dovi_split", "mode", "bl");
-        if (retrying || !auto_mode || (ret != AVERROR(ENOENT) &&
-                           ret != AVERROR_OPTION_NOT_FOUND))
+        if (require_compatible_output || !auto_mode ||
+            (ret != AVERROR(ENOENT) && ret != AVERROR_OPTION_NOT_FOUND))
             return ret;
     }
     if (!s->bl->codec->dv_el_present)
@@ -237,9 +238,9 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
                !!(support & MP_ANDROID_FEL_MAIN10));
     codec->try_android_dovi_fel = try_fel &&
         (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
-    bool direct = policy == DEMUX_DOVI_FEL_TRY_NATIVE ||
-                  policy == DEMUX_DOVI_FEL_NATIVE_ONLY;
-    codec->prefer_android_dovi_p7 = direct && !auto_hdr10 &&
+    bool prefer_native_p7 = policy == DEMUX_DOVI_FEL_TRY_NATIVE ||
+                            policy == DEMUX_DOVI_FEL_NATIVE_ONLY;
+    codec->prefer_android_dovi_p7 = prefer_native_p7 && !auto_hdr10 &&
         interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7);
     if (codec->try_android_dovi_fel || codec->prefer_android_dovi_p7)
         return DEMUX_DOVI_PROFILE7_PRESERVE;
@@ -281,11 +282,8 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
                     ? "P8.1 conversion" : "HDR10 fallback");
         return NULL;
     }
-    if (requested == DEMUX_DOVI_PROFILE7_PRESERVE &&
-        !bl->codec->dv_el_present)
-    {
+    if (requested == DEMUX_DOVI_PROFILE7_PRESERVE && !bl->codec->dv_el_present)
         return NULL;
-    }
 
     struct mp_dovi_split *s = talloc_zero(demuxer, struct mp_dovi_split);
     talloc_set_destructor(s, mp_dovi_split_destructor);

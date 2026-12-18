@@ -21,7 +21,7 @@ def generate(root, output):
         source += function(video, name)
     direct_output = video.index("bool should_use_android_dolby_vision_direct_output(")
     source += function(video[direct_output:], "should_use_android_dolby_vision_direct_output")
-    source += function(video, "retry_android_dovi_fel")
+    source += function(video, "retry_android_dovi_p7")
     for name in ("is_android_dolby_vision_direct_output_active",
                  "android_video_output_changed", "init_video_out_for_track"):
         source += function(video, name)

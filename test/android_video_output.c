@@ -105,8 +105,9 @@ struct MPContext {
     struct demuxer *demuxer;
     struct playlist_entry *playing;
     struct playlist *playlist;
-    int64_t android_dovi_fel_retry_entry;
-    double android_dovi_fel_retry_pts;
+    const char *stream_open_filename;
+    int64_t android_dovi_p7_retry_entry;
+    double android_dovi_p7_retry_pts;
     int shown_vframes;
     int stop_play, play_dir, video_status, audio_status;
     struct seek_params seek, current_seek;
@@ -887,15 +888,24 @@ static void test_dolby_vision_fel_output(void)
     // Native-only playback can reopen the item after direct output fails.
     codec.prefer_android_dovi_p7 = true;
     direct_wanted = dovi_output_init_failed = true;
+    ctx.stream_open_filename = "fdclose://10";
+    assert(!retry_android_dovi_p7(&ctx, &track));
+    assert(!ctx.stop_play && !entry.reloading);
+
+    ctx.stream_open_filename = "movie.mkv";
     extra = (struct vo_extra){0};
     assert(!init_video_out_for_track(&ctx, &track, &extra));
     assert(ctx.stop_play == PT_CURRENT_ENTRY && entry.reloading);
-    assert(ctx.android_dovi_fel_retry_entry == entry.id);
-    assert(ctx.android_dovi_fel_retry_pts == MP_NOPTS_VALUE);
+    assert(ctx.android_dovi_p7_retry_entry == entry.id);
+    assert(ctx.android_dovi_p7_retry_pts == MP_NOPTS_VALUE);
     struct track audio = {0};
     ctx.current_track[0][STREAM_AUDIO] = &audio;
     test_prepare_outputs(&ctx);
     assert(!ctx.ao_chain);
+    ctx.stop_play = 0;
+    ctx.shown_vframes = 1;
+    assert(retry_android_dovi_p7(&ctx, &track));
+    assert(ctx.android_dovi_p7_retry_pts == get_current_time(&ctx));
     direct_wanted = dovi_output_init_failed = false;
 }
 

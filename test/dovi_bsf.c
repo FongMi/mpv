@@ -236,7 +236,8 @@ static void check_fel_auto(void)
     const int auto_hdr10 = DEMUX_DOVI_PROFILE7_AUTO_HDR10;
     const int gpu = DEMUX_DOVI_FEL_TRY_GPU;
     const int native = DEMUX_DOVI_FEL_TRY_NATIVE;
-    const int retry = DEMUX_DOVI_FEL_COMPATIBLE;
+    const int native_only = DEMUX_DOVI_FEL_NATIVE_ONLY;
+    const int compatible = DEMUX_DOVI_FEL_COMPATIBLE;
     const int none = DEMUX_DOVI_FEL_NONE;
     const struct {
         int requested, supported, policy;
@@ -260,16 +261,19 @@ static void check_fel_auto(void)
         {automatic, main10,       gpu,  true,  false, false, hdr10,      false, false},
         {automatic, main10,       none, true,  false, true,  hdr10,      false, false},
         {preserve,  main10,       gpu,  true,  true,  false, preserve,   true,  false},
-        {preserve,  p7,           gpu,  true,  true,  false, preserve,   false, false},
+        {preserve,  p7,           gpu,  true,  true,  false, hdr10,      false, false},
+        {preserve,  p7 | p81, compatible, true, true, false, conversion, false, false},
+        {preserve,  p7,          none,  true,  true,  false, preserve,   false, false},
         {hdr10,     main10,       gpu,  true,  true,  false, hdr10,      false, false},
         {conversion, main10,     gpu,  true,  true,  false, conversion, false, false},
         {automatic, p7 | p81 | main10, native, true, true, false, preserve, true, true},
         {automatic, p7 | p81, native, true, true, false, preserve, false, true},
-        {automatic, p7 | p81 | main10, retry, true, true, false, conversion, false, false},
-        {automatic, p7 | main10, retry, true, true, false, hdr10, false, false},
-        {automatic, p7, retry, true, true, false, hdr10, false, false},
+        {automatic, p7 | main10, native_only, true, true, false, preserve, false, true},
+        {automatic, p7 | p81 | main10, compatible, true, true, false, conversion, false, false},
+        {automatic, p7 | main10, compatible, true, true, false, hdr10, false, false},
+        {automatic, p7, compatible, true, true, false, hdr10, false, false},
         {auto_hdr10, p7 | p81 | main10, gpu, true, true, false, preserve, true, false},
-        {auto_hdr10, p7 | p81 | main10, retry, true, true, false, hdr10, false, false},
+        {auto_hdr10, p7 | p81 | main10, compatible, true, true, false, hdr10, false, false},
     };
     for (int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         struct demux_opts opts = {.dovi_profile7_mode = cases[i].requested};

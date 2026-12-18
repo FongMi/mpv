@@ -351,8 +351,8 @@ typedef struct MPContext {
 
     struct vo *video_out;
     struct track *android_dolby_vision_direct_failed_track;
-    uint64_t android_dovi_fel_retry_entry;
-    double android_dovi_fel_retry_pts;
+    uint64_t android_dovi_p7_retry_entry;
+    double android_dovi_p7_retry_pts;
     // next_frame[0] is the next frame, next_frame[1] the one after that.
     // The +1 is for adding 1 additional frame in backstep mode.
     struct mp_image *next_frames[VO_MAX_REQ_FRAMES + 1];
