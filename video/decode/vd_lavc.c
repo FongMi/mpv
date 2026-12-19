@@ -283,7 +283,7 @@ typedef struct lavc_ctx {
     bool hwdec_failed;
     bool hwdec_notified;
     bool force_eof;
-    int wait_for_keyframe; // max number of frames to wait for keyframe after reset
+    int wait_for_keyframe; // startup drop budget, held until a keyframe for FEL EL
 
     bool intra_only;
     int framedrop_flags;
@@ -1443,7 +1443,10 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
     if (ctx->wait_for_keyframe > 0 && pkt) {
         if (!pkt->keyframe && !ctx->intra_only) {
             MP_DBG(vd, "Waiting for keyframe after reinit (dropping frame).\n");
-            ctx->wait_for_keyframe--;
+            // An independent EL entry point can be farther away than the
+            // generic hardware decoder's startup budget.
+            if (ctx->hwdec_role != HWDEC_ROLE_DOVI_EL)
+                ctx->wait_for_keyframe--;
             return 0;
         }
         ctx->wait_for_keyframe = 0;

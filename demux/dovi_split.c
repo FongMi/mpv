@@ -453,6 +453,8 @@ static enum dovi_packet_result filter_packet(struct mp_dovi_split *s,
         return DOVI_PACKET_ERROR;
 
     demux_packet_copy_attribs(dst, src);
+    if (s->mode == DOVI_FILTER_SPLIT)
+        dst->keyframe = dst->avpacket->flags & AV_PKT_FLAG_KEY;
     dst->stream = stream;
     *out = dst;
     return DOVI_PACKET_READY;

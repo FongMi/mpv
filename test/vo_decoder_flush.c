@@ -162,9 +162,12 @@ static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 #define AVERROR(x) (-(x))
 #define AVERROR_EOF (-999)
 #define AVERROR_BUG (-998)
+#define AVERROR_EXTERNAL (-997)
+#define AV_NOPTS_VALUE INT64_MIN
 #define AV_PIX_FMT_MEDIACODEC 1
 #define AVDISCARD_ALL 99
 #define IMGFMT_CUDA 2
+#define IMGFMT_MEDIACODEC 3
 #define HWDEC_WAIT_KEYFRAME_COUNT 2
 #define MP_DBG(...)
 #define MP_ERR(...)
@@ -172,8 +175,12 @@ static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 #define MP_TARRAY_APPEND(ctx, array, num, item) do { (void)(item); abort(); } while (0)
 
 typedef struct codec { int skip_frame, flushes, feeds, reads; } AVCodecContext;
-typedef struct frame { void *buf[4]; int pts, pkt_dts, duration; } AVFrame;
-struct mp_image { int imgfmt, pts, dts, pkt_duration; void *planes[4]; };
+typedef struct frame { void *buf[4]; int64_t pts, pkt_dts, duration; } AVFrame;
+struct mp_image {
+    int imgfmt, pts, dts, pkt_duration;
+    void *planes[4], *hw_device_ref;
+};
+enum { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_EL };
 struct demux_packet { bool keyframe; };
 struct hwdec_info { bool copying; int pix_fmt; };
 struct hwdec_opts { int software_fallback; };
@@ -184,6 +191,8 @@ typedef struct {
     void *avpkt, *codec;
     bool flushing, deferred_eof_reset, hwdec_request_reinit, use_hwdec;
     bool hwdec_failed, intra_only, hw_probing, force_eof;
+    int hwdec_role;
+    void *hwdec_dev;
     int wait_for_keyframe, num_requeue_packets, codec_timebase;
     int num_sent_packets, num_delay_queue, hwdec_fail_count;
     struct hwdec_opts *hwdec_opts;
@@ -214,7 +223,8 @@ static void handle_err(struct mp_filter *filter) { abort(); }
 static void mp_codec_info_from_av(AVCodecContext *avctx, void *codec) { abort(); }
 static struct mp_image *mp_image_from_av_frame(AVFrame *frame) { abort(); }
 static void av_frame_unref(AVFrame *frame) { abort(); }
-static int mp_pts_from_av(int value, int *tbase) { return value; }
+static void *av_buffer_ref(void *buffer) { abort(); }
+static double mp_pts_from_av(int64_t value, int *tbase) { return value; }
 
 #include "vo_decoder_flush_functions.h"
 
@@ -321,9 +331,42 @@ static void test_codec_eof(void)
     assert(codec.flushes == 4 && !ctx.deferred_eof_reset);
 }
 
+static void test_fel_enhancement_seek_waits_for_keyframe(void)
+{
+    AVCodecContext codec = {0};
+    vd_ffmpeg_ctx ctx = {
+        .avctx = &codec, .use_hwdec = true, .hwdec_role = HWDEC_ROLE_DOVI_EL,
+    };
+    struct mp_filter filter = {.priv = &ctx};
+    struct demux_packet packet = {0};
+
+    reset_avctx(&filter);
+    for (int i = 0; i <= HWDEC_WAIT_KEYFRAME_COUNT; i++)
+        assert(send_packet(&filter, &packet) == 0 && !codec.feeds);
+    packet.keyframe = true;
+    assert(send_packet(&filter, &packet) == 0 && codec.feeds == 1);
+    packet.keyframe = false;
+    assert(send_packet(&filter, &packet) == 0 && codec.feeds == 2);
+}
+
+static void test_ordinary_decoder_seek_keeps_keyframe_budget(void)
+{
+    AVCodecContext codec = {0};
+    vd_ffmpeg_ctx ctx = {.avctx = &codec, .use_hwdec = true};
+    struct mp_filter filter = {.priv = &ctx};
+    struct demux_packet packet = {0};
+
+    reset_avctx(&filter);
+    for (int i = 0; i < HWDEC_WAIT_KEYFRAME_COUNT; i++)
+        assert(send_packet(&filter, &packet) == 0 && !codec.feeds);
+    assert(send_packet(&filter, &packet) == 0 && codec.feeds == 1);
+}
+
 int main(void)
 {
     test_codec_eof();
+    test_fel_enhancement_seek_waits_for_keyframe();
+    test_ordinary_decoder_seek_keeps_keyframe_budget();
 #ifndef _WIN32
     assert(pthread_mutex_init(&worker.lock, NULL) == 0);
     assert(pthread_cond_init(&worker.wake, NULL) == 0);

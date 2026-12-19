@@ -9,6 +9,8 @@
 #define AVERROR(e) (-(e))
 #define AVERROR_OPTION_NOT_FOUND (-1414549496)
 #define AVERROR_INVALIDDATA (-1094995529)
+#define AVERROR_EOF (-541478725)
+#define AV_PKT_FLAG_KEY 1
 #define AV_OPT_SEARCH_CHILDREN 1
 #define AV_OPT_SEARCH_FAKE_OBJ 2
 #define MP_WARN(ctx, ...) ((void)(ctx))
@@ -73,7 +75,13 @@ typedef struct AVBSFContext {
     AVCodecParameters *par_in;
     int time_base_in;
 } AVBSFContext;
-typedef struct AVPacket AVPacket;
+typedef struct AVPacket { int flags; } AVPacket;
+struct demux_packet {
+    int pts, dts, duration, stream, len;
+    bool keyframe;
+    unsigned char *buffer;
+    AVPacket *avpacket;
+};
 struct mp_codec_params {
     bool dv_el_present;
     bool dovi_p7_no_mediacodec_copy;
@@ -86,6 +94,7 @@ struct mp_codec_params {
 struct sh_stream {
     struct mp_codec_params *codec;
     struct sh_stream *el;
+    int index;
 };
 struct demux_opts { int dovi_profile7_mode; };
 struct demuxer_params { bool seekable_by_parent; };
@@ -96,6 +105,7 @@ struct demuxer {
     bool seekable;
     int dovi_fel_policy;
     void *log;
+    void *packet_pool;
 };
 
 static struct sh_stream *sh_stream_dependent_sibling(struct sh_stream *bl)
@@ -122,7 +132,72 @@ static int av_opt_set(void *context, const char *option, const char *value,
                        int flags);
 static int av_bsf_init(AVBSFContext *context);
 
+static AVPacket split_output;
+static struct demux_packet split_packet;
+
+static AVPacket *copy_packet_data(struct demux_packet *packet)
+{
+    return packet->avpacket;
+}
+
+static int av_bsf_send_packet(AVBSFContext *bsf, AVPacket *packet) { return 0; }
+static void av_packet_free(AVPacket **packet) { *packet = NULL; }
+static void av_bsf_flush(AVBSFContext *bsf) {}
+
+static int av_bsf_receive_packet(AVBSFContext *bsf, AVPacket *packet)
+{
+    *packet = split_output;
+    return 0;
+}
+
+static void av_packet_unref(AVPacket *packet) { packet->flags = 0; }
+
+static struct demux_packet *new_demux_packet_from_avpacket(void *pool,
+                                                          AVPacket *packet)
+{
+    static AVPacket ref;
+    ref = *packet;
+    split_packet.avpacket = &ref;
+    return &split_packet;
+}
+
+static void demux_packet_copy_attribs(struct demux_packet *dst,
+                                     struct demux_packet *src)
+{
+    dst->pts = src->pts;
+    dst->dts = src->dts;
+    dst->duration = src->duration;
+    dst->keyframe = src->keyframe;
+}
+
 #include "dovi_bsf_functions.h"
+
+static void check_el_keyframe(void)
+{
+    unsigned char data = 1;
+    AVPacket input = {0}, staging = {0};
+    AVBSFContext bsf = {0};
+    struct demuxer demuxer = {0};
+    struct sh_stream el = {.index = 2};
+    struct mp_dovi_split split = {
+        .demuxer = &demuxer, .bsf = &bsf, .staging = &staging,
+        .mode = DOVI_FILTER_SPLIT, .el = &el,
+    };
+    struct demux_packet bl = {
+        .pts = 39, .dts = 38, .duration = 1, .stream = 1,
+        .keyframe = true, .buffer = &data, .len = 1, .avpacket = &input,
+    };
+    split_output.flags = 0;
+    struct demux_packet *packet = mp_dovi_split_dispatch(&split, &bl);
+    assert(packet && !packet->keyframe && bl.keyframe);
+    assert(packet->pts == bl.pts && packet->dts == bl.dts);
+    assert(packet->duration == bl.duration && packet->stream == el.index);
+
+    bl.keyframe = false;
+    split_output.flags = AV_PKT_FLAG_KEY;
+    packet = mp_dovi_split_dispatch(&split, &bl);
+    assert(packet && packet->keyframe && !bl.keyframe);
+}
 
 enum fail_stage {
     FILTER, ALLOC, PARAMETERS, COPY, OPTION, COMPRESSION, INIT, NUM_STAGES,
@@ -428,6 +503,7 @@ static void check_separate_el_config(void)
 
 int main(void)
 {
+    check_el_keyframe();
     check(DEMUX_DOVI_PROFILE7_PRESERVE, false, false, true,
           0, DOVI_FILTER_SPLIT, 0, 0, 1);
     check(DEMUX_DOVI_PROFILE7_HDR10, false, true, true,
