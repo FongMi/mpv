@@ -482,7 +482,9 @@ features += {'memrchr': cc.has_function('memrchr', args: '-D_GNU_SOURCE',
                                         prefix: '#include <string.h>')}
 features += {'pipe2': cc.has_function('pipe2', args: '-D_GNU_SOURCE',
                                       prefix: '#include <unistd.h>')}
-features += {'clone': cc.has_header_symbol('sched.h', 'clone', args: '-D_GNU_SOURCE')}
+# Avoid sharing bionic's fdsan state with the child through clone(CLONE_VM).
+features += {'clone': host_machine.system() != 'android' and
+                      cc.has_header_symbol('sched.h', 'clone', args: '-D_GNU_SOURCE')}
 features += {'rfork': cc.has_header_symbol('unistd.h', 'RFSPAWN') and
                       cc.has_function('rfork_thread', prefix: '#include <unistd.h>')}
 
