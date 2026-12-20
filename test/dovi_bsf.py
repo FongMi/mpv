@@ -33,6 +33,7 @@ def generate(root, output):
     code += function(lavf, "handle_layered_video_group")
     pair = (root / "demux/dovi_packet_pair.c").read_text(encoding="utf-8")
     code += "\n" + pair[pair.index("#define MAX_BASE_BYTES"):]
+    code += function(source, "mp_dovi_split_read_layered_base")
     output.write_text(code, encoding="utf-8")
 
 

@@ -67,6 +67,7 @@ struct mp_image_params {
     bool no_dovi;
     bool no_enhancement_layer;
     bool dovi_fel_p81;
+    bool dovi_mapping_required;
 };
 
 /* Memory management:

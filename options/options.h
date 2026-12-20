@@ -107,6 +107,7 @@ typedef struct mp_vo_opts {
     struct m_geometry android_surface_size;
     struct mpv_node android_surface_frame;
     int android_dolby_vision_output;
+    bool android_prefer_direct_video_output;
     int android_dovi_fel;
     int android_vulkan_aimagereader_backend;
     int64_t android_osd_wid;

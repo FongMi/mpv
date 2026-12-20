@@ -185,15 +185,16 @@ test('hwdec-policy', hwdec_policy)
 android_surface_frame_header = custom_target('android-surface-frame-functions',
     input: files('../video/out/android_common.c', '../video/out/vo.h',
                  '../player/command.c', '../player/command.h', '../video/out/vo.c',
-                 '../sub/osd.c',
+                 '../sub/osd.c', '../common/common.c', '../video/mp_image.c',
+                 '../video/out/aspect.c',
                  '../video/out/vo_gpu_next.c', '../video/out/gpu_next/video.c',
                  '../video/out/vo_gpu.c', '../video/out/vo_mediacodec_embed.c',
                  '../video/out/opengl/context_android.c'),
     depend_files: files('vo_android_frame.py'),
-    output: 'android_surface_frame_functions.h',
-    command: [python, files('android_surface_frame.py'), '--generate', '@OUTPUT@'])
+    output: ['android_surface_frame_functions.h', 'android_surface_frame_types.h'],
+    command: [python, files('android_surface_frame.py'), '--generate', '@OUTPUT0@'])
 android_surface_frame = executable('android-surface-frame',
-    ['android_surface_frame.c', android_surface_frame_header])
+    ['android_surface_frame.c', android_surface_frame_header], dependencies: libm)
 test('android-surface-frame', android_surface_frame)
 
 android_video_output_header = custom_target('android-video-output-functions',
@@ -621,12 +622,12 @@ dovi_fel_header = custom_target('dovi-fel-functions',
     input: files('../video/hwdec.c', '../video/out/gpu/hwdec.c',
                  '../filters/f_enhancement_pair.c',
                  '../filters/f_decoder_wrapper.c',
-                 '../video/out/vo_gpu_next.c',
+                 '../video/out/vo.h', '../video/out/vo_gpu_next.c',
                  '../video/out/hwdec/hwdec_aimagereader.c',
                  '../video/out/hwdec/hwdec_aimagereader_vk.c'),
     depend_files: files('vo_android_frame.py'),
-    output: 'dovi_fel_functions.h',
-    command: [python, files('dovi_fel.py'), '--generate', '@OUTPUT@'])
+    output: ['dovi_fel_functions.h', 'dovi_fel_types.h'],
+    command: [python, files('dovi_fel.py'), '--generate', '@OUTPUT0@'])
 dovi_fel = executable('dovi-fel', ['dovi_fel.c', dovi_fel_header])
 test('dovi-fel', dovi_fel)
 

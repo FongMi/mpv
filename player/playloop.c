@@ -294,12 +294,12 @@ static double calculate_framestep_pts(MPContext *mpctx, double current_time,
     return current_time + pts;
 }
 
-static void mp_seek(MPContext *mpctx, struct seek_params seek)
+bool mp_seek(MPContext *mpctx, struct seek_params seek)
 {
     struct MPOpts *opts = mpctx->opts;
 
     if (!mpctx->demuxer || !seek.type || seek.amount == MP_NOPTS_VALUE)
-        return;
+        return false;
 
     if (seek.type == MPSEEK_CHAPTER) {
         mpctx->last_chapter_flag = false;
@@ -309,7 +309,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     bool hr_seek_very_exact = seek.exact == MPSEEK_VERY_EXACT;
     double current_time = get_playback_time(mpctx);
     if (current_time == MP_NOPTS_VALUE && seek.type == MPSEEK_RELATIVE)
-        return;
+        return false;
     if (current_time == MP_NOPTS_VALUE)
         current_time = 0;
     double seek_pts = MP_NOPTS_VALUE;
@@ -389,7 +389,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
             MP_ERR(mpctx, "You can force it with '--force-seekable=yes'.\n");
         }
-        return;
+        return false;
     }
 
     mpctx->play_dir = play_dir;
@@ -444,7 +444,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
         }
     }
 
-    if (mpctx->vo_chain && mpctx->shown_vframes > 0 && play_dir > 0 &&
+    if (mpctx->vo_chain && play_dir > 0 &&
         opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
         track_requires_android_dovi_fel(mpctx, mpctx->vo_chain->track))
         mp_output_chain_begin_fel_seek(mpctx->vo_chain->filter,
@@ -463,6 +463,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
 
     mpctx->current_seek = seek;
     redraw_subs(mpctx);
+    return true;
 }
 
 // This combines consecutive seek requests.

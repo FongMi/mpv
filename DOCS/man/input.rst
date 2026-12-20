@@ -3167,9 +3167,19 @@ Property list
     distinct frames reconstructed with the enhancement layer and submitted
     since the last output reset.
 
+``dolby-vision-p5-fallback-reason``
+    Reason the current Android Profile 5 track switched from Vulkan to
+    OpenGL ES. Unavailable if Vulkan did not fail on this track.
+
 ``dolby-vision-fel-fallback-reason``
     Reason the Android Profile 7 FEL route was abandoned for this file, when
     playback was reopened in compatibility mode.
+
+``dolby-vision-fel-output``
+    Output of the last submitted frame in the Android dual-decoder path.
+    ``fel`` uses the enhancement picture, ``zero-residual`` only applies
+    Dolby Vision metadata, and ``p81`` and ``hdr10`` use the compatible
+    base layer. Unavailable outside this path or after a video reset.
 
 ``dolby-vision-fel-p81-active``
     Whether the last presented frame used Profile 8.1 metadata while waiting
@@ -3794,6 +3804,9 @@ Property list
     ``track-list/N/decoder-desc``
         If this track is being decoded, the human-readable decoder name,
 
+    ``track-list/N/decoder-component``
+        The active platform decoder component name, when reported by the decoder.
+
     ``track-list/N/demux-w``, ``track-list/N/demux-h``
         Video size hint as indicated by the container. (Not always accurate.)
 
@@ -3856,6 +3869,10 @@ Property list
         Dolby Vision profile and level before bitstream conversion. These are
         only available when they differ from the decoder input.
 
+    ``track-list/N/dolby-vision-hdr10plus-conversion``
+        Available and true when Dolby Vision to HDR10+ synthesis is enabled
+        for this track. This property does not indicate display output.
+
     ``track-list/N/metadata``,
         Works like the ``metadata`` property, but it accesses metadata that is
         set per track/stream instead of global values for the entire file.
@@ -3893,6 +3910,7 @@ Property list
                 "ff-index"          MPV_FORMAT_INT64
                 "decoder"           MPV_FORMAT_STRING
                 "decoder-desc"      MPV_FORMAT_STRING
+                "decoder-component" MPV_FORMAT_STRING
                 "demux-w"           MPV_FORMAT_INT64
                 "demux-h"           MPV_FORMAT_INT64
                 "demux-crop-x"      MPV_FORMAT_INT64
@@ -4055,6 +4073,15 @@ Property list
     Direct MediaCodec output requires a successful codec buffer release to the
     same Surface. A layout resize can reuse that submission until video reset or
     reconfiguration; codec source dimensions are independent of View dimensions.
+
+``android-video-rect``
+    The recommended placement of the ``mediacodec_embed`` video Surface as
+    ``width:height:left:top:right:bottom``, in pixels of the specified viewport.
+    The bounds cover the whole video image and may extend past the viewport
+    when cropped, zoomed or panned. Keep ``--android-surface-size`` set to the
+    full viewport as the video Surface moves or changes size. The property is
+    unavailable until video is configured, or when the viewport, bounds or
+    resulting Surface size cannot be represented as Android View coordinates.
 
 ``vo-passes``
     Contains introspection about the VO's active render passes and their
@@ -4332,6 +4359,10 @@ Property list
     ``description``
         Human readable description of the decoder and codec.
 
+    ``mediacodec``
+        Whether the decoder supports selecting an Android MediaCodec component
+        with ``--ad-mediacodec`` or ``--vd-mediacodec``.
+
     When querying the property with the client API using ``MPV_FORMAT_NODE``,
     or with Lua ``mp.get_property_native``, this will return a mpv_node with
     the following contents:
@@ -4343,9 +4374,11 @@ Property list
                 "codec"         MPV_FORMAT_STRING
                 "driver"        MPV_FORMAT_STRING
                 "description"   MPV_FORMAT_STRING
+                "mediacodec"    MPV_FORMAT_FLAG
 
 ``encoder-list``
-    List of libavcodec encoders. This has the same format as ``decoder-list``.
+    List of libavcodec encoders. This has the same format as ``decoder-list``
+    without the ``mediacodec`` field.
     The encoder names (``driver`` entries) can be passed to ``--ovc`` and
     ``--oac`` (without the ``lavc:`` prefix required by ``--vd`` and ``--ad``).
 

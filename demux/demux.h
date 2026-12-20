@@ -107,6 +107,7 @@ enum demux_dovi_fel_policy {
     DEMUX_DOVI_FEL_TRY_NATIVE,
     DEMUX_DOVI_FEL_NATIVE_ONLY,
     DEMUX_DOVI_FEL_COMPATIBLE,
+    DEMUX_DOVI_FEL_BASE_ONLY,
 };
 
 #define SEEK_FACTOR   (1 << 1)      // argument is in range [0,1]

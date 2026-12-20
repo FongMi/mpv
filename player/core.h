@@ -113,6 +113,8 @@ struct track {
 
     // Decoder initialization failed.
     bool dec_failed;
+    bool android_direct_output_failed;
+    const char *android_dovi_vulkan_failure;
 
     // The type specific ID, also called aid (audio), sid (subs), vid (video).
     // For UI purposes only; this ID doesn't have anything to do with any
@@ -188,6 +190,7 @@ struct vo_chain {
     bool underrun;
     bool underrun_signaled;
     double dovi_fel_wait_deadline;
+    double dovi_p81_wait_deadline;
     unsigned int dovi_fel_pairs;
 };
 
@@ -354,6 +357,7 @@ typedef struct MPContext {
     struct vo *video_out;
     struct track *android_dolby_vision_direct_failed_track;
     uint64_t android_dovi_p7_retry_entry;
+    enum demux_dovi_fel_policy android_dovi_p7_retry_policy;
     double android_dovi_p7_retry_pts;
     const char *android_dovi_p7_retry_reason;
     // next_frame[0] is the next frame, next_frame[1] the one after that.
@@ -553,6 +557,7 @@ void update_playback_speed(struct MPContext *mpctx);
 void uninit_audio_out(struct MPContext *mpctx);
 void uninit_audio_chain(struct MPContext *mpctx);
 void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track);
+void reinit_audio_decoder_policy(struct MPContext *mpctx);
 float audio_get_gain(struct MPContext *mpctx);
 void audio_update_volume(struct MPContext *mpctx);
 void reload_audio_output(struct MPContext *mpctx);
@@ -682,6 +687,7 @@ char *chapter_name(struct MPContext *mpctx, int chapter);
 double chapter_start_time(struct MPContext *mpctx, int chapter);
 int get_chapter_count(struct MPContext *mpctx);
 int get_cache_buffering_percentage(struct MPContext *mpctx);
+bool mp_seek(struct MPContext *mpctx, struct seek_params seek);
 void execute_queued_seek(struct MPContext *mpctx);
 void run_playloop(struct MPContext *mpctx);
 void mp_idle(struct MPContext *mpctx);
@@ -743,6 +749,7 @@ bool wants_android_dolby_vision_direct_output(struct MPContext *mpctx,
                                               struct track *track);
 bool is_android_video_output_waiting_for_surface(struct MPContext *mpctx);
 bool wants_android_direct_output(struct MPContext *mpctx, struct track *track);
+bool prefers_android_direct_output(struct MPContext *mpctx, struct track *track);
 bool should_use_android_direct_output(struct MPContext *mpctx,
                                      struct track *track);
 bool should_use_android_dolby_vision_direct_output(struct MPContext *mpctx,
@@ -751,11 +758,12 @@ bool is_android_direct_output_active(struct MPContext *mpctx);
 bool android_video_output_changed(struct MPContext *mpctx, struct track *track);
 int64_t get_android_retained_video_wid(struct MPContext *mpctx);
 void reinit_video_chain(struct MPContext *mpctx);
+void retry_failed_video_decoder(struct MPContext *mpctx);
 void reinit_video_chain_with_retained_frame(struct MPContext *mpctx,
                                             int64_t retained_video_wid);
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
 bool try_reinit_video_chain(struct MPContext *mpctx, struct track *track,
-                            int64_t retained_video_wid);
+                            int64_t retained_video_wid, bool probe_vulkan);
 int reinit_video_filters(struct MPContext *mpctx);
 void write_video(struct MPContext *mpctx);
 void mp_force_video_refresh(struct MPContext *mpctx);

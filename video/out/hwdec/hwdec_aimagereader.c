@@ -438,7 +438,7 @@ static int init(struct ra_hwdec *hw)
     if (!use_gl && !use_vulkan)
         return -1;
     if (hw->role != HWDEC_ROLE_DEFAULT &&
-        (!use_vulkan || strcmp(hw->ra_ctx->vo->driver->name, "gpu-next") != 0))
+        strcmp(hw->ra_ctx->vo->driver->name, "gpu-next") != 0)
         return -1;
 
     if (use_gl && !init_gl(hw))
@@ -464,6 +464,11 @@ static int init(struct ra_hwdec *hw)
             gl_check_extension(gl->extensions, es2_exts[0]) &&
             gl_check_extension(gl->extensions, "GL_EXT_YUV_target");
 #endif
+        if (hw->role != HWDEC_ROLE_DEFAULT &&
+            (!p->has_gl_yuv_target || !p->CreateSyncKHR)) {
+            MP_ERR(hw, "Profile 7 FEL requires raw YUV EGLImage sampling and native fences.\n");
+            return -1;
+        }
         if (external_essl3)
             hw->glsl_extensions = es3_exts;
         else
@@ -638,7 +643,8 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
 {
     struct priv *p = mapper->priv;
     struct priv_owner *o = mapper->owner->priv;
-    bool raw_dovi = mapper->src_params.repr.dovi != NULL;
+    bool raw_dovi = mapper->src_params.repr.dovi != NULL ||
+                    mapper->owner->role != HWDEC_ROLE_DEFAULT;
 
     p->log = mapper->log;
 
@@ -710,8 +716,7 @@ static int mapper_init(struct ra_hwdec_mapper *mapper)
         return -1;
 
     if (raw_dovi) {
-        // Profile 5 exposes normalized 10-bit YUV samples through the external
-        // texture, without P010 storage padding.
+        // Raw external sampling returns normalized YUV without P010 padding.
         mapper->dst_params.repr.bits = (struct pl_bit_encoding) {
             .sample_depth = 10,
             .color_depth = 10,
@@ -1121,6 +1126,17 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     }
 #endif
 
+    AHardwareBuffer_Desc desc;
+    o->AHardwareBuffer_describe(hwbuf, &desc);
+    if (require_fel && (desc.format != AHARDWAREBUFFER_FORMAT_YCbCr_P010 ||
+                        desc.layers != 1 ||
+                        !(desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE))) {
+        MP_ERR(mapper, "Profile 7 FEL requires a GPU-sampleable P010 image (got 0x%x).\n",
+               desc.format);
+        o->AImage_delete(image);
+        return -1;
+    }
+
     EGLClientBuffer buf = p->GetNativeClientBufferANDROID(hwbuf);
     if (!buf) {
         o->AImage_delete(image);
@@ -1153,13 +1169,11 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
     p->stats.mapped_images++;
 
     // Update texture size since it may differ.
-    AHardwareBuffer_Desc d;
-    o->AHardwareBuffer_describe(hwbuf, &d);
-    if (mapper->tex[0]->params.w != (int)d.width ||
-        mapper->tex[0]->params.h != (int)d.height) {
-        MP_VERBOSE(p, "Texture dimensions changed to %dx%d\n", d.width, d.height);
-        mapper->tex[0]->params.w = d.width;
-        mapper->tex[0]->params.h = d.height;
+    if (mapper->tex[0]->params.w != (int)desc.width ||
+        mapper->tex[0]->params.h != (int)desc.height) {
+        MP_VERBOSE(p, "Texture dimensions changed to %dx%d\n", desc.width, desc.height);
+        mapper->tex[0]->params.w = desc.width;
+        mapper->tex[0]->params.h = desc.height;
     }
 
     return 0;

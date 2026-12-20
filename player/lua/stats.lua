@@ -1275,27 +1275,55 @@ local function append_dolby_vision(s, track)
     local profile = track["dolby-vision-profile"]
     local source = track["source-dolby-vision-profile"] or profile
     local fel = mp.get_property_native("dolby-vision-fel-info")
-    local p81 = mp.get_property_native("dolby-vision-fel-p81-active")
+    local output = mp.get_property("dolby-vision-fel-output")
     if not source and not fel then
         return
     end
 
     local route
-    if fel then
-        route = "P7 FEL · Dual MediaCodec + Vulkan"
-    elseif p81 or (source == 7 and profile == 8) then
+    if fel or output == "zero-residual" then
+        local context = mp.get_property("current-gpu-context")
+        route = fel and "P7 FEL · Dual MediaCodec" or "P7 · Zero residual · Dual MediaCodec"
+        if context == "androidvk" then
+            route = route .. " + Vulkan"
+        elseif context == "android" then
+            route = route .. " + OpenGL ES"
+        end
+    elseif track["dolby-vision-hdr10plus-conversion"] then
+        route = format("P%s → HDR10+ conversion", source == 8 and "8.1" or source)
+    elseif output == "p81" or (source == 7 and profile == 8) then
         route = "P7 → P8.1"
-    elseif source == 7 and not profile then
+    elseif output == "hdr10" or (source == 7 and not profile) then
         route = "P7 → HDR10 (BL)"
     else
         route = format("P%d", source)
         if track.decoder and mp.get_property_native("vo-configured") and
             mp.get_property("current-vo") == "mediacodec_embed" then
             route = route .. " Native (MediaCodec)"
+        elseif source == 5 and mp.get_property_native("vo-configured") and
+               mp.get_property("current-vo") == "gpu-next" then
+            local context = mp.get_property("current-gpu-context")
+            local hw = mp.get_property("hwdec-current")
+            local target = mp.get_property_native("video-target-params")
+            local api = context == "androidvk" and "Vulkan" or
+                        context == "android" and "OpenGL ES" or context
+            if api and hw then
+                route = format("P5 · %s + %s", hw == "no" and "FFmpeg" or hw, api)
+                if target and target.gamma then
+                    route = route .. " → " .. target.gamma
+                end
+            end
         end
     end
     append(s, route, {prefix="Dolby Vision:"})
-    local fallback = p81 and "Waiting for a matching enhancement frame" or
+    if source == 5 and mp.get_property("current-gpu-context") == "android" then
+        local reason = mp.get_property("dolby-vision-p5-fallback-reason")
+        if reason then
+            append(s, reason, {prefix="P5 Fallback:"})
+        end
+    end
+    local fallback = output == "p81" and "Waiting for a matching enhancement frame" or
+                     output == "hdr10" and "No matching Dolby Vision metadata" or
                      mp.get_property("dolby-vision-fel-fallback-reason")
     if fallback and source == 7 and not fel then
         append(s, fallback, {prefix="FEL Fallback:"})
@@ -1326,6 +1354,13 @@ local function append_decoder_output(s)
 end
 
 
+local function append_decoder(s, track)
+    if track then
+        append(s, track["decoder-component"] or track["decoder"], {prefix="Decoder:"})
+    end
+end
+
+
 local function add_video(s)
     local r = mp.get_property_native("video-params")
     local ro = mp.get_property_native("video-out-params")
@@ -1343,14 +1378,11 @@ local function add_video(s)
     if track and append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""}) then
         append(s, track["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
                no_prefix_markup=true, suffix="]"})
-        if track["codec"] ~= track["decoder"] then
-            append(s, track["decoder"], {prefix="[", nl="", indent=" ", prefix_sep="",
-                   no_prefix_markup=true, suffix="]"})
-        end
         append_property(s, "hwdec-current", {prefix="HW:", nl="",
                         indent=o.prefix_sep .. o.prefix_sep,
                         no_prefix_markup=false, suffix=""}, {no=true, [""]=true}, true)
     end
+    append_decoder(s, track)
     append_dolby_vision(s, track)
     append_decoder_output(s)
     local has_prefix = false
@@ -1458,13 +1490,10 @@ local function add_audio(s)
         append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""})
         append(s, track["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
                no_prefix_markup=true, suffix="]"})
-        if track["codec"] ~= track["decoder"] then
-            append(s, track["decoder"], {prefix="[", nl="", indent=" ", prefix_sep="",
-                   no_prefix_markup=true, suffix="]"})
-        end
     end
     append_property(s, "current-ao", {prefix="AO:", nl="",
                                       indent=o.prefix_sep .. o.prefix_sep})
+    append_decoder(s, track)
     if output and output.format then
         local output_type = "PCM"
         if output.format:match("^spdif%-") then

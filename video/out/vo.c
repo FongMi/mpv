@@ -154,6 +154,7 @@ struct vo_internal {
 
 #if HAVE_ANDROID
     struct vo_android_surface_frame android_surface_frame;
+    struct vo_android_video_rect android_video_rect;
     bool android_video_surface_transform;
 #endif
     struct voctrl_motion_info motion_info;
@@ -344,6 +345,33 @@ void vo_get_android_surface_frame(struct vo *vo, const struct mp_vo_opts *opts,
         frame.token == request.token && frame.wid == request.wid &&
         frame.width == request.width && frame.height == request.height)
         *out = frame;
+}
+
+void vo_android_publish_video_rect(struct vo *vo,
+    const struct vo_android_video_rect *rect)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    struct vo_android_video_rect *old = &in->android_video_rect;
+    bool changed = old->wid != rect->wid || old->width != rect->width ||
+                   old->height != rect->height ||
+                   !mp_rect_equals(&old->rect, &rect->rect);
+    *old = *rect;
+    mp_mutex_unlock(&in->lock);
+    if (changed)
+        vo_event(vo, VO_EVENT_WIN_STATE);
+}
+
+bool vo_get_android_video_rect(struct vo *vo, const struct mp_vo_opts *opts,
+    struct vo_android_video_rect *rect)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    *rect = in->android_video_rect;
+    mp_mutex_unlock(&in->lock);
+    return rect->wid && rect->wid == opts->WinID &&
+           rect->width == opts->android_surface_size.w &&
+           rect->height == opts->android_surface_size.h;
 }
 #endif
 

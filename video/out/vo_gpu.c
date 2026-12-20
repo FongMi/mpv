@@ -74,9 +74,15 @@ static enum ra_color_hint_result set_target_hint(
     if (sw->fns->target_csp)
         target = sw->fns->target_csp(sw);
 
+    struct mp_image_params input = {0};
+    if (frame->current) {
+        input = frame->current->params;
+        gl_video_use_hlg_base_layer(&input);
+    }
+
     struct pl_color_space hint = {0};
     enum gl_target_hint_status status = gl_video_prepare_target_hint(
-        opts, frame->current ? &frame->current->params.color : NULL,
+        opts, frame->current ? &input.color : NULL,
         &target, p->ctx->supports_auto_colorspace_hint, &hint, NULL);
     if (status != GL_TARGET_HINT_VALID)
         return ra_swapchain_set_color(sw, pl_sw, NULL);

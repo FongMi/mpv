@@ -10,7 +10,8 @@ import tempfile
 
 
 def function(source, name):
-    match = re.search(r"(?m)^[\w *]+\b" + re.escape(name) + r"\([^;]*?\)\s*\{", source)
+    signature = rf"(?m)^[A-Za-z_][\w *]*\b{re.escape(name)}\([^;{{}}]*?\)\s*\{{"
+    match = re.search(signature, source)
     if not match:
         raise ValueError(f"Missing production function: {name}")
     start = match.start()

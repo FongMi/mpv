@@ -240,6 +240,7 @@ struct gl_video *gl_video_init(struct ra *ra, struct mp_log *log,
 void gl_video_uninit(struct gl_video *p);
 void gl_video_set_osd_source(struct gl_video *p, struct osd_state *osd);
 bool gl_video_check_format(struct gl_video *p, int mp_format);
+void gl_video_use_hlg_base_layer(struct mp_image_params *params);
 void gl_video_config(struct gl_video *p, struct mp_image_params *params);
 void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
                            const struct ra_fbo *fbo, int flags);

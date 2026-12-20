@@ -49,6 +49,7 @@ struct priv {
     struct mp_chmap force_channel_map;
     uint32_t skip_samples, trim_samples;
     bool preroll_done;
+    bool timed_out;
     double next_pts;
     AVRational codec_timebase;
     struct lavc_state state;
@@ -81,7 +82,8 @@ const struct m_sub_options ad_lavc_conf = {
 };
 
 static bool init(struct mp_filter *da, struct mp_codec_params *codec,
-                 const char *decoder)
+                 const char *decoder, const char *mediacodec_name,
+                 const char *mediacodec_mode)
 {
     struct priv *ctx = da->priv;
     struct MPOpts *mpopts = mp_get_config_group(ctx, da->global, &mp_opt_root);
@@ -140,6 +142,16 @@ static bool init(struct mp_filter *da, struct mp_codec_params *codec,
 #endif
 
     mp_set_avopts(da->log, ctx->avctx, opts->avopts);
+    if (mediacodec_name &&
+        av_opt_set(ctx->avctx, "codec_name", mediacodec_name,
+                   AV_OPT_SEARCH_CHILDREN) < 0)
+        return false;
+    if (mediacodec_mode &&
+        av_opt_set(ctx->avctx, "codec_mode", mediacodec_mode,
+                   AV_OPT_SEARCH_CHILDREN) < 0) {
+        MP_ERR(da, "FFmpeg lacks MediaCodec decoder class selection.\n");
+        return false;
+    }
 
     if (mp_set_avctx_codec_headers(ctx->avctx, codec) < 0) {
         MP_ERR(da, "Could not set decoder parameters.\n");
@@ -154,6 +166,7 @@ static bool init(struct mp_filter *da, struct mp_codec_params *codec,
         return false;
     }
 
+    mp_codec_component_from_av(ctx->avctx, codec);
     ctx->next_pts = MP_NOPTS_VALUE;
 
     return true;
@@ -176,8 +189,20 @@ static void ad_lavc_reset(struct mp_filter *da)
     ctx->skip_samples = 0;
     ctx->trim_samples = 0;
     ctx->preroll_done = false;
+    ctx->timed_out = false;
     ctx->next_pts = MP_NOPTS_VALUE;
     ctx->state = (struct lavc_state){0};
+}
+
+static void handle_decode_error(struct mp_filter *da, int error)
+{
+    struct priv *priv = da->priv;
+    MP_ERR(da, "Error decoding audio: %s\n", av_err2str(error));
+    // A decoder that has timed out cannot make progress by polling again.
+    if (error == AVERROR(ETIMEDOUT)) {
+        priv->timed_out = true;
+        mp_filter_internal_mark_failed(da);
+    }
 }
 
 static int send_packet(struct mp_filter *da, struct demux_packet *mpkt)
@@ -194,8 +219,8 @@ static int send_packet(struct mp_filter *da, struct demux_packet *mpkt)
     mp_set_av_packet(priv->avpkt, mpkt, &priv->codec_timebase);
 
     int ret = avcodec_send_packet(avctx, mpkt ? priv->avpkt : NULL);
-    if (ret < 0)
-        MP_ERR(da, "Error decoding audio.\n");
+    if (ret < 0 && ret != AVERROR(EAGAIN))
+        handle_decode_error(da, ret);
     return ret;
 }
 
@@ -213,7 +238,7 @@ static int receive_frame(struct mp_filter *da, struct mp_frame *out)
         avcodec_flush_buffers(priv->avctx);
         return ret;
     } else if (ret < 0 && ret != AVERROR(EAGAIN)) {
-        MP_ERR(da, "Error decoding audio.\n");
+        handle_decode_error(da, ret);
     }
 
     if (priv->avframe->flags & AV_FRAME_FLAG_DISCARD)
@@ -251,6 +276,8 @@ static int receive_frame(struct mp_filter *da, struct mp_frame *out)
     }
 
     if (!priv->preroll_done) {
+        if (!priv->codec->decoder_component)
+            mp_codec_component_from_av(avctx, priv->codec);
         // Skip only if this isn't already handled by AV_FRAME_DATA_SKIP_SAMPLES.
         if (!priv->skip_samples)
             priv->skip_samples = avctx->delay;
@@ -286,6 +313,13 @@ static void ad_lavc_process(struct mp_filter *ad)
 {
     struct priv *priv = ad->priv;
 
+    if (priv->timed_out) {
+        if (!priv->state.eof_returned && mp_pin_in_needs_data(ad->ppins[1])) {
+            priv->state.eof_returned = true;
+            mp_pin_in_write(ad->ppins[1], MP_EOF_FRAME);
+        }
+        return;
+    }
     lavc_process(ad, &priv->state, send_packet, receive_frame);
 }
 
@@ -297,9 +331,11 @@ static const struct mp_filter_info ad_lavc_filter = {
     .destroy = ad_lavc_destroy,
 };
 
-static struct mp_decoder *create(struct mp_filter *parent,
-                                 struct mp_codec_params *codec,
-                                 const char *decoder)
+static struct mp_decoder *create_decoder(struct mp_filter *parent,
+                                         struct mp_codec_params *codec,
+                                         const char *decoder,
+                                         const char *mediacodec_name,
+                                         const char *mediacodec_mode)
 {
     struct mp_filter *da = mp_filter_create(parent, &ad_lavc_filter);
     if (!da)
@@ -314,7 +350,7 @@ static struct mp_decoder *create(struct mp_filter *parent,
     priv->codec = codec;
     priv->public.f = da;
 
-    if (!init(da, codec, decoder)) {
+    if (!init(da, codec, decoder, mediacodec_name, mediacodec_mode)) {
         talloc_free(da);
         return NULL;
     }
@@ -323,6 +359,29 @@ static struct mp_decoder *create(struct mp_filter *parent,
     mp_chmap_from_av_layout(&priv->codec->channels, &priv->avctx->ch_layout);
 
     return &priv->public;
+}
+
+static struct mp_decoder *create(struct mp_filter *parent,
+                                 struct mp_codec_params *codec,
+                                 const char *decoder)
+{
+    return create_decoder(parent, codec, decoder, NULL, NULL);
+}
+
+struct mp_decoder *ad_lavc_create_mediacodec(struct mp_filter *parent,
+                                            struct mp_codec_params *codec,
+                                            const char *decoder,
+                                            const char *name,
+                                            const char *mode)
+{
+    return create_decoder(parent, codec, decoder, name, mode);
+}
+
+bool ad_lavc_is_software_decoder(const char *decoder)
+{
+    const AVCodec *codec = avcodec_find_decoder_by_name(decoder);
+    return codec && !(codec->capabilities &
+                      (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID));
 }
 
 static void add_decoders(struct mp_decoder_list *list)

@@ -221,6 +221,7 @@ static void gpu_process(struct mp_filter *f)
     res->pts = mpi->pts;
     res->dts = mpi->dts;
     res->nominal_fps = mpi->nominal_fps;
+    res->params.dovi_mapping_required = mpi->params.dovi_mapping_required;
 
     talloc_free(mpi);
 

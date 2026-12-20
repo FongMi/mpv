@@ -1175,8 +1175,24 @@ static void init_video_format(struct gl_video *p)
     gl_video_setup_hooks(p);
 }
 
+void gl_video_use_hlg_base_layer(struct mp_image_params *params)
+{
+    if (params->imgfmt != IMGFMT_MEDIACODEC ||
+        params->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION ||
+        params->dovi_mapping_required ||
+        params->transfer_orig != PL_COLOR_TRC_HLG)
+        return;
+
+    // The legacy renderer uses the compatible base layer without RPU mapping.
+    mp_image_params_restore_dovi_mapping(params);
+    params->repr.dovi = NULL;
+    params->color.hdr = pl_hdr_metadata_empty;
+    params->light = MP_CSP_LIGHT_SCENE_HLG;
+}
+
 static void init_video(struct gl_video *p)
 {
+    gl_video_use_hlg_base_layer(&p->image_params);
     struct ra_hwdec *hwdec = ra_hwdec_get(&p->hwdec_ctx, p->image_params.imgfmt);
     if (hwdec) {
         if (hwdec->driver->overlay_frame) {

@@ -573,6 +573,7 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
     dst->params.sys_orig = src->params.sys_orig;
     dst->params.no_dovi = src->params.no_dovi;
     dst->params.no_enhancement_layer = src->params.no_enhancement_layer;
+    dst->params.dovi_mapping_required = src->params.dovi_mapping_required;
 
     // ensure colorspace consistency
     enum pl_color_system dst_forced_csp = mp_image_params_get_forced_csp(&dst->params);
@@ -891,11 +892,16 @@ bool mp_image_params_equal(const struct mp_image_params *p1,
            p1->force_window == p2->force_window &&
            pl_color_space_equal(&p1->color, &p2->color) &&
            pl_color_repr_equal(&p1->repr, &p2->repr) &&
+           (p1->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION ||
+            (p1->primaries_orig == p2->primaries_orig &&
+             p1->transfer_orig == p2->transfer_orig &&
+             p1->sys_orig == p2->sys_orig)) &&
            p1->light == p2->light &&
            p1->chroma_location == p2->chroma_location &&
            p1->vflip == p2->vflip &&
            p1->rotate == p2->rotate &&
            p1->stereo3d == p2->stereo3d &&
+           p1->dovi_mapping_required == p2->dovi_mapping_required &&
            mp_rect_equals(&p1->crop, &p2->crop);
 }
 
@@ -1193,6 +1199,7 @@ struct mp_image *mp_image_from_av_frame(struct AVFrame *src)
         dst->params.light = p->light;
         dst->params.no_dovi = p->no_dovi;
         dst->params.no_enhancement_layer = p->no_enhancement_layer;
+        dst->params.dovi_mapping_required = p->dovi_mapping_required;
 #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(60, 11, 100)
         dst->params.repr.alpha = p->repr.alpha;
 #endif

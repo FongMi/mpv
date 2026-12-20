@@ -112,6 +112,11 @@ static int init_bsf(struct mp_dovi_split *s, const char *name,
         goto fail;
 
     bsf->time_base_in = mp_get_codec_timebase(s->bl->codec);
+    if (s->layered_el) {
+        ret = set_layered_dovi_config(bsf->par_in, s->bl->codec->source_dv_level);
+        if (ret < 0)
+            goto fail;
+    }
     ret = av_opt_set(bsf, option, value, AV_OPT_SEARCH_CHILDREN);
     if (ret < 0)
         goto fail;
@@ -256,6 +261,10 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
     bool auto_mode = requested == DEMUX_DOVI_PROFILE7_AUTO || auto_hdr10;
     struct mp_codec_params *codec = bl->codec;
     enum demux_dovi_fel_policy policy = demuxer->dovi_fel_policy;
+    if (policy == DEMUX_DOVI_FEL_BASE_ONLY) {
+        codec->dovi_p7_no_mediacodec_copy = true;
+        return DEMUX_DOVI_PROFILE7_HDR10;
+    }
     bool managed = policy != DEMUX_DOVI_FEL_NONE;
     if (!auto_mode && (!managed || requested != DEMUX_DOVI_PROFILE7_PRESERVE))
         return requested;
@@ -295,7 +304,8 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
         return DEMUX_DOVI_PROFILE7_HDR10;
     if (!managed && interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P7))
         return DEMUX_DOVI_PROFILE7_PRESERVE;
-    if (interleaved_base_and_rpu && (support & MP_ANDROID_DOVI_P81))
+    if ((interleaved_base_and_rpu || sh_stream_dependent_sibling(bl)) &&
+        (support & MP_ANDROID_DOVI_P81))
         return DEMUX_DOVI_PROFILE7_P81;
     if (managed || (support & MP_ANDROID_HEVC_MAIN10))
         return DEMUX_DOVI_PROFILE7_HDR10;
@@ -348,7 +358,8 @@ static bool can_convert_to_hdr10plus(
     // Only upgrade a route that already prefers the PQ base layer.
     bool hevc = par->codec_id == AV_CODEC_ID_HEVC;
     bool av1 = par->codec_id == AV_CODEC_ID_AV1;
-    bool p7 = hevc && dovi->dv_profile == 7 && base_mode == DEMUX_DOVI_PROFILE7_HDR10;
+    bool p7 = hevc && dovi->dv_profile == 7 && base_mode == DEMUX_DOVI_PROFILE7_HDR10 &&
+              demuxer->dovi_fel_policy != DEMUX_DOVI_FEL_BASE_ONLY;
     bool hdr10_mode = demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_HDR10 ||
                       demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_AUTO_HDR10;
     bool compatible = dovi->dv_bl_signal_compatibility_id == 1 && hdr10_mode &&
@@ -506,7 +517,7 @@ fail:
     return NULL;
 }
 
-struct mp_dovi_split *mp_dovi_split_create_layered_hdr10plus(
+struct mp_dovi_split *mp_dovi_split_create_layered(
     struct demuxer *demuxer, struct sh_stream *bl, struct sh_stream *el,
     enum demux_dovi_profile7_mode mode)
 {
@@ -514,8 +525,12 @@ struct mp_dovi_split *mp_dovi_split_create_layered_hdr10plus(
     AVDOVIDecoderConfigurationRecord dovi = {
         .dv_profile = 7, .bl_present_flag = 1, .rpu_present_flag = 1,
     };
-    if (!bl->codec->lav_codecpar || !el->codec->lav_codecpar ||
-        !can_convert_to_hdr10plus(demuxer, bl->codec, &dovi, mode))
+    AVCodecParameters *par = bl->codec->lav_codecpar;
+    if (!par || !el->codec->lav_codecpar ||
+        par->codec_id != AV_CODEC_ID_HEVC ||
+        el->codec->lav_codecpar->codec_id != AV_CODEC_ID_HEVC ||
+        (mode != DEMUX_DOVI_PROFILE7_P81 &&
+         !can_convert_to_hdr10plus(demuxer, bl->codec, &dovi, mode)))
         return NULL;
 
     struct mp_dovi_split *s = talloc_zero(demuxer, struct mp_dovi_split);
@@ -549,19 +564,30 @@ struct mp_dovi_split *mp_dovi_split_create_layered_hdr10plus(
     if (ret < 0)
         goto fail;
 
-    AVCodecParameters *par = bl->codec->lav_codecpar;
-    ret = set_layered_dovi_config(par, bl->codec->source_dv_level);
-    if (ret < 0)
-        goto fail;
     if (par->extradata_size >= 23 && par->extradata[0] == 1 &&
         AV_RB24(par->extradata) != 1 && AV_RB32(par->extradata) != 1)
         s->base_nal_length_size = (par->extradata[21] & 3) + 1;
 
-    use_hdr10plus_base_layer(bl);
+    if (mode == DEMUX_DOVI_PROFILE7_P81) {
+        // Attach the EL's RPU by PTS before converting the resulting access unit.
+        s->mode = DOVI_FILTER_P81;
+        ret = init_bsf(s, "dovi_rpu", "convert", "p81");
+        if (ret >= 0)
+            ret = sync_decoder_parameters(s);
+        if (ret < 0)
+            goto fail;
+        bl->codec->dv_el_present = false;
+        MP_INFO(demuxer, "Dolby Vision: converting separate layers to Profile 8.1.\n");
+    } else {
+        ret = set_layered_dovi_config(par, bl->codec->source_dv_level);
+        if (ret < 0)
+            goto fail;
+        use_hdr10plus_base_layer(bl);
+    }
     return s;
 
 fail:
-    MP_VERBOSE(demuxer, "Dolby Vision: paired HDR10+ conversion unavailable: %s.\n",
+    MP_VERBOSE(demuxer, "Dolby Vision: layered conversion unavailable: %s.\n",
                av_err2str(ret));
     talloc_free(s);
     return NULL;
@@ -784,7 +810,12 @@ struct demux_packet *mp_dovi_split_read_layered_base(struct mp_dovi_split *s,
             base = append_layer_rpu(s, base, rpu);
             free_demux_packet(rpu);
         }
-        return base;
+        if (s->mode == DOVI_FILTER_P81 && !mp_dovi_split_filter_base(s, &base)) {
+            free_demux_packet(base);
+            continue;
+        }
+        if (base)
+            return base;
     }
     return NULL;
 }

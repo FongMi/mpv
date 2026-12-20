@@ -15,13 +15,19 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <limits.h>
+#include <math.h>
+
 #include <libavcodec/mediacodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_mediacodec.h>
 
+#include "config.h"
 #include "common/common.h"
 #include "android_common.h"
 #include "android_osd_overlay.h"
+#include "aspect.h"
+#include "sub/osd.h"
 #include "vo.h"
 #include "video/mp_image.h"
 #include "video/hwdec.h"
@@ -193,6 +199,62 @@ static void update_surface_frame(struct vo *vo)
     }
 }
 
+static bool set_video_rect_axis(double start, double end,
+                                int *out_start, int *out_end)
+{
+    start = round(start);
+    end = round(end);
+    if (!(start >= INT_MIN && end <= INT_MAX && end > start &&
+          end - start <= INT_MAX))
+        return false;
+
+    *out_start = start;
+    *out_end = end;
+    return true;
+}
+
+static void update_video_rect(struct vo *vo, struct mp_image_params *params)
+{
+    struct priv *p = vo->priv;
+    int w = vo->opts->android_surface_size.w;
+    int h = vo->opts->android_surface_size.h;
+    if (!params || params->force_window || params->w <= 0 || params->h <= 0 ||
+        w <= 0 || h <= 0 || p->video_wid != vo->opts->WinID)
+    {
+        vo_android_publish_video_rect(vo, &(struct vo_android_video_rect){0});
+        return;
+    }
+
+    struct mp_rect src, dst;
+    struct mp_osd_res osd;
+    mp_get_src_dst_rects(vo->log, vo->opts, vo->driver->caps, params, w, h,
+                         vo->monitor_par, &src, &dst, &osd);
+
+    struct mp_rect crop = {0, 0, params->w, params->h};
+    if (mp_image_crop_valid(params))
+        crop = params->crop;
+
+    // The OSD margins describe the crop before viewport clipping. Map the
+    // whole image through that rectangle because MediaCodec fills the Surface.
+    double sx = ((double)w - osd.ml - osd.mr) / mp_rect_w(crop);
+    double sy = ((double)h - osd.mt - osd.mb) / mp_rect_h(crop);
+    struct vo_android_video_rect rect = {
+        .wid = p->video_wid,
+        .width = w,
+        .height = h,
+    };
+    if (!set_video_rect_axis(osd.ml - crop.x0 * sx,
+                             osd.ml + (params->w - crop.x0) * sx,
+                             &rect.rect.x0, &rect.rect.x1) ||
+        !set_video_rect_axis(osd.mt - crop.y0 * sy,
+                             osd.mt + (params->h - crop.y0) * sy,
+                             &rect.rect.y0, &rect.rect.y1))
+    {
+        rect = (struct vo_android_video_rect){0};
+    }
+    vo_android_publish_video_rect(vo, &rect);
+}
+
 static int control(struct vo *vo, uint32_t request, void *data)
 {
     struct priv *p = vo->priv;
@@ -204,8 +266,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
     }
     if (request == VOCTRL_EXTERNAL_RESIZE) {
         update_surface_frame(vo);
+        update_video_rect(vo, vo->params);
         return VO_TRUE;
     }
+    if (request == VOCTRL_SET_PANSCAN)
+        update_video_rect(vo, vo->params);
     if (request == VOCTRL_SET_PANSCAN ||
         request == VOCTRL_UPDATE_RENDER_OPTS ||
         request == VOCTRL_UPDATE_OSD_SIZE)
@@ -234,6 +299,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
 {
     struct priv *p = vo->priv;
     p->submitted_video = false;
+    update_video_rect(vo, params);
     android_osd_overlay_invalidate_geometry(p->osd_overlay);
     int width = 0;
     int height = 0;
@@ -247,6 +313,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
 static void uninit(struct vo *vo)
 {
     struct priv *p = vo->priv;
+    vo_android_publish_video_rect(vo, &(struct vo_android_video_rect){0});
     vo_android_uninit(vo);
     mp_image_unrefp(&p->next_image);
     android_osd_overlay_destroy(p->osd_overlay);

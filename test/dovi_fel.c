@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dovi_fel_types.h"
+
 #define CHECK(cond) do { if (!(cond)) return __LINE__; } while (0)
 #define IMGFMT_MEDIACODEC 1
 #define MP_IMGFIELD_INTERLACED 1
@@ -122,16 +124,14 @@ struct priv {
     struct mp_image_params last_format, fixed_format;
     double fps;
     int play_dir;
-    bool frame_dovi_fel;
-    bool frame_dovi_p81;
+    enum vo_dovi_output frame_dovi_output;
     uint64_t frame_fel_id, last_fel_frame_id;
 };
 
 struct vo {
     void *priv;
     int params_mutex;
-    bool dovi_fel_active;
-    bool dovi_fel_p81;
+    enum vo_dovi_output dovi_output;
     uint64_t dovi_fel_frames;
 };
 
@@ -281,15 +281,15 @@ int main(void)
     struct vo vo = {.priv = &renderer};
     int initial_lock_calls = lock_calls;
     publish_dovi_fel_info(&vo, true);
-    CHECK(!vo.dovi_fel_active && vo.dovi_fel_frames == 0);
+    CHECK(vo.dovi_output == VO_DOVI_NONE && vo.dovi_fel_frames == 0);
     CHECK(lock_calls == initial_lock_calls);
 
-    renderer.frame_dovi_fel = true;
+    renderer.frame_dovi_output = VO_DOVI_FEL;
     renderer.frame_fel_id = 8;
     publish_dovi_fel_info(&vo, false);
-    CHECK(!vo.dovi_fel_active && vo.dovi_fel_frames == 0);
+    CHECK(vo.dovi_output == VO_DOVI_NONE && vo.dovi_fel_frames == 0);
     publish_dovi_fel_info(&vo, true);
-    CHECK(vo.dovi_fel_active && vo.dovi_fel_frames == 1);
+    CHECK(vo.dovi_output == VO_DOVI_FEL && vo.dovi_fel_frames == 1);
     publish_dovi_fel_info(&vo, true);
     renderer.frame_fel_id = 7;
     publish_dovi_fel_info(&vo, true);
@@ -298,14 +298,18 @@ int main(void)
     renderer.frame_fel_id = 9;
     publish_dovi_fel_info(&vo, true);
     CHECK(vo.dovi_fel_frames == 2);
-    renderer.frame_dovi_fel = false;
-    renderer.frame_dovi_p81 = true;
+    renderer.frame_dovi_output = VO_DOVI_P81;
     publish_dovi_fel_info(&vo, true);
-    CHECK(!vo.dovi_fel_active && vo.dovi_fel_p81 && vo.dovi_fel_frames == 2);
-    renderer.frame_dovi_p81 = false;
-    renderer.frame_dovi_fel = true;
+    CHECK(vo.dovi_output == VO_DOVI_P81 && vo.dovi_fel_frames == 2);
+    renderer.frame_dovi_output = VO_DOVI_HDR10;
+    publish_dovi_fel_info(&vo, true);
+    CHECK(vo.dovi_output == VO_DOVI_HDR10 && vo.dovi_fel_frames == 2);
+    renderer.frame_dovi_output = VO_DOVI_ZERO_RESIDUAL;
+    publish_dovi_fel_info(&vo, true);
+    CHECK(vo.dovi_output == VO_DOVI_ZERO_RESIDUAL && vo.dovi_fel_frames == 2);
+    renderer.frame_dovi_output = VO_DOVI_FEL;
     renderer.frame_fel_id = 10;
     publish_dovi_fel_info(&vo, true);
-    CHECK(vo.dovi_fel_active && !vo.dovi_fel_p81 && vo.dovi_fel_frames == 3);
+    CHECK(vo.dovi_output == VO_DOVI_FEL && vo.dovi_fel_frames == 3);
     return 0;
 }

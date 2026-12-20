@@ -14,18 +14,23 @@ from vo_android_frame import function
 def generate(root, output):
     video = (root / "player/video.c").read_text(encoding="utf-8")
     source = "#if HAVE_ANDROID\n"
+    source += function(video, "is_android_dolby_vision_track")
     source += function(video, "should_prefer_android_hdr_output")
     source += "#endif\n"
     for name in ("android_direct_output_surfaces_ready", "is_android_direct_output_forced",
-                 "wants_android_direct_output", "should_use_android_direct_output"):
+                 "wants_android_direct_output", "prefers_android_direct_output",
+                 "should_use_android_direct_output",
+                 "should_use_android_dolby_vision_direct_output"):
         source += function(video, name)
-    direct_output = video.index("bool should_use_android_dolby_vision_direct_output(")
-    source += function(video[direct_output:], "should_use_android_dolby_vision_direct_output")
+    source += function(video, "check_required_dovi_mapping")
+    source += function(video, "is_converted_dovi_p81")
     source += function(video, "retry_android_dovi_p7")
     for name in ("is_android_dolby_vision_direct_output_active",
+                 "needs_android_dovi_p5_mapping",
                  "android_video_output_changed", "init_video_out_for_track"):
         source += function(video, name)
     source += function(video, "android_video_output_needs_surface")
+    source += function(video, "recover_stalled_dovi_p81")
     source += function(video, "is_android_video_output_waiting_for_surface")
     source += function(video, "get_android_retained_video_wid")
     source += function(video, "reset_video_state")
@@ -46,6 +51,7 @@ def generate(root, output):
     source += entry[:hdr_start] + entry[hdr_end:alloc]
     source += "    test_video_output_init(mpctx, track);\n    return true;\n}\n"
     source += function(video, "reinit_video_chain_src")
+    source += function(video, "fallback_from_android_dovi_vulkan")
     loadfile = (root / "player/loadfile.c").read_text(encoding="utf-8")
     start = loadfile.index("    reinit_video_chain(mpctx);", loadfile.index("static void play_current_file"))
     end = loadfile.index("    // For lavfi-complex mode", start)
@@ -66,7 +72,9 @@ def generate(root, output):
     source += "    struct MPOpts *opts = mpctx->opts;\n"
     source += "    return !(" + check[1] + ");\n}\n"
     command = (root / "player/command.c").read_text(encoding="utf-8")
-    output.write_text(source + function(command, "update_video_output"), encoding="utf-8")
+    source += function(command, "init_android_gpu_video_output")
+    source += function(command, "update_video_output")
+    output.write_text(source, encoding="utf-8")
 
 
 def main():

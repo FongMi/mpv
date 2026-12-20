@@ -255,6 +255,7 @@ struct gl_next_opts {
     struct pl_tone_map_constants tone_constants;
     bool delayed_peak;
     int sub_hdr_peak;
+    int android_dovi_peak;
     int image_subs_hdr_peak;
     int border_background;
     float background_blur_radius;
@@ -294,6 +295,9 @@ const struct m_sub_options gl_next_conf = {
         {"tone-mapping-reinhard-contrast", OPT_FLOAT(tone_constants.reinhard_contrast), M_RANGE(0, 1)},
         {"tone-mapping-linear-knee", OPT_FLOAT(tone_constants.linear_knee), M_RANGE(0, 1)},
         {"tone-mapping-exposure", OPT_FLOAT(tone_constants.exposure), M_RANGE(0, 10)},
+#if HAVE_ANDROID
+        {"android-dolby-vision-peak", OPT_INT(android_dovi_peak), M_RANGE(0, 10000)},
+#endif
         {"sub-hdr-peak", OPT_CHOICE(sub_hdr_peak, {"auto", 0}, {"sdr", PL_COLOR_SDR_WHITE}),
             M_RANGE(10, 10000)},
         {"image-subs-hdr-peak", OPT_CHOICE(image_subs_hdr_peak, {"sdr", PL_COLOR_SDR_WHITE},
@@ -3283,6 +3287,14 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
     bool strict_sw_params = hint && opts->target_hint_strict;
     apply_target_options(p, &target, hint ? hint->hdr.min_luma : target_csp.hdr.min_luma,
                          strict_sw_params, target_ref_luma, &target_csp);
+    // Use display luminance only for an actual HDR surface. A fallback SDR
+    // swapchain must keep its own white point, even for PQ source material.
+    if (p->next_opts->android_dovi_peak >= PL_COLOR_SDR_WHITE &&
+        !opts->target_peak && p->ra_ctx->vo->extra.android_dovi_p5 &&
+        pl_color_transfer_is_hdr(target.color.transfer))
+    {
+        target.color.hdr.max_luma = p->next_opts->android_dovi_peak;
+    }
     bool clip_gamut = pl_primaries_valid(&target.color.hdr.prim);
     clip_gamut = clip_gamut && target.color.transfer != PL_COLOR_TRC_SCRGB;
     if (clip_gamut) {
@@ -3472,7 +3484,9 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                                        can_interpolate, &motion_result);
     stats_time_end(p->stats, "render");
     bool require_fel = frame->current && frame->current->hw_device_ref;
-    if (require_fel && render_ok &&
+    bool require_mapping = require_fel ||
+                           (frame->current && frame->current->params.dovi_mapping_required);
+    if (require_mapping && render_ok &&
         (pl_renderer_get_errors(p->rr).errors &
          (PL_RENDER_ERR_SAMPLING | PL_RENDER_ERR_FBO)))
         render_ok = false;
@@ -3480,7 +3494,7 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
         if (p->motion)
             p->motion_state = MOTION_ERROR;
         MP_ERR(p, "Failed rendering frame!\n");
-        if (require_fel || motion_result < 0 || deferred_hwdec_path_active(p))
+        if (require_mapping || motion_result < 0 || deferred_hwdec_path_active(p))
             *backend_error = true;
         goto done;
     }

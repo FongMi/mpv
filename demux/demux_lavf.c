@@ -1527,7 +1527,7 @@ static void handle_layered_video_group(demuxer_t *demuxer, AVStreamGroup *stg)
     if (bl_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
         el_st->codecpar->codec_id == AV_CODEC_ID_HEVC) {
         struct mp_dovi_split *split =
-            mp_dovi_split_create_layered_hdr10plus(demuxer, bl_sh, el_sh, mode);
+            mp_dovi_split_create_layered(demuxer, bl_sh, el_sh, mode);
         if (split) {
             priv->streams[bl_st->index]->dovi_split = split;
             priv->streams[el_st->index]->dovi_layered_source = split;

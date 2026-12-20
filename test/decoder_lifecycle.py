@@ -14,6 +14,8 @@ def generate(root, output):
     source += function(audio, "init_audio_decoder")
     source += function(video, "uninit_video_decoder")
     source += function(audio, "uninit_audio_decoder")
+    source += function(video, "recover_hdr10plus_conversion")
+    source += function(video, "mark_android_direct_output_failed")
     source += function(video, "handle_video_init_failure")
     source += function(video, "reinit_video_decoder")
     source += function(audio, "reinit_audio_decoder")

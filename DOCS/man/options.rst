@@ -1343,6 +1343,26 @@ Video
     Set this option only if you have reason to believe the automatically
     determined value is wrong.
 
+``--vd-mediacodec=<codec>=<component>[,...]``
+    Select specific Android MediaCodec components for video codecs. The keys
+    are the canonical codec names from ``decoder-list``, such as ``h264``.
+    For matching tracks, this requires the named component and takes precedence
+    over ``--hwdec``. This requires FFmpeg MediaCodec decoders with the
+    ``codec_name`` option.
+
+``--vd-mediacodec-mode=<auto|hardware|software>``
+    Require an Android MediaCodec video decoder of the specified class. By
+    default, ``auto`` leaves selection to ``--vd-mediacodec`` and ``--hwdec``.
+    A required class takes precedence over those options and does not fall
+    back to FFmpeg software decoding. This requires the FFmpeg MediaCodec
+    ``codec_mode`` option.
+
+``--video-software-only=<yes|no>``
+    Require a software video decoder (default: no). This disables hardware
+    acceleration and excludes hardware and hybrid FFmpeg decoder wrappers,
+    including MediaCodec. It takes precedence over ``--hwdec``,
+    ``--hwdec-software-fallback``, ``--vd-mediacodec`` and ``--vd-mediacodec-mode``.
+
 ``--hwdec=<api1,api2,...|no|auto|auto-copy>``
     Specify the hardware video decoding API that should be used if possible.
     Whether hardware decoding is actually done depends on the video codec. If
@@ -2204,6 +2224,34 @@ Audio
 
         Enabling compressed audio passthrough (AC3 and DTS via SPDIF/HDMI) with
         this option is not possible. Use ``--audio-spdif`` instead.
+
+``--audio-software-only=<yes|no>``
+    Use only software audio decoders (default: ``no``). This excludes hardware
+    and hybrid audio decoders and disables compressed audio passthrough. The
+    ``--ad`` list still sets the priority among eligible decoders. If no
+    eligible decoder is available, audio decoding fails for that track.
+    Changing this option during playback reinitializes a regular audio chain.
+    When encoding with ``--o`` or using ``--lavfi-complex``, audio decoders pick up
+    the option the next time they are opened. Video decoding is controlled
+    separately by ``--hwdec``.
+
+``--ad-mediacodec=<codec>=<component>[,...]``
+    Select specific Android MediaCodec components for audio codecs. The keys
+    are the canonical codec names from ``decoder-list``, such as ``aac``.
+    For matching tracks, this requires the named component and disables
+    compressed audio passthrough. ``--audio-software-only=yes`` takes precedence.
+    This requires FFmpeg MediaCodec decoders with the ``codec_name`` option.
+    When encoding or using ``--lavfi-complex``, changes take effect the next
+    time the audio decoder is opened.
+
+``--audio-decoder-mode=<auto|hardware|software|ffmpeg>``
+    Require an Android MediaCodec audio decoder of the specified class, or
+    use FFmpeg software decoding with ``ffmpeg``. These modes disable audio
+    passthrough and take precedence over ``--ad-mediacodec``. The default,
+    ``auto``, uses the usual audio decoder selection and honors
+    ``--audio-software-only``. Video decoder selection is independent. If a
+    live change cannot open a manually selected audio track, selecting a
+    compatible decoder policy can reopen the same track.
 
 ``--volume=<value>``
     Set the startup volume. 0 means silence, 100 means no volume reduction or
@@ -4183,6 +4231,27 @@ Demuxer
     Force demuxer type. Use a '+' before the name to force it; this will skip
     some checks. Give the demuxer name as printed by ``--demuxer=help``.
 
+``--demuxer-dovi-hdr10plus=<yes|no>``
+    Enable Dolby Vision to HDR10+ metadata conversion for HEVC with a PQ
+    base layer (default: no). This augments a Profile 7 ``hdr10`` fallback,
+    including paired tracks in Matroska, MP4, and Blu-ray transport streams.
+    Single-track transport streams with a Dolby Vision configuration record
+    are also eligible. Profile 8.1 uses this conversion when
+    ``--demuxer-dovi-profile7`` is ``hdr10`` or ``auto-hdr10``. Native Dolby
+    Vision and preserved enhancement-layer routes keep their priority.
+    Authored HDR10+ takes precedence on each picture. If conversion fails,
+    playback resumes at the current position using the HDR10 base layer
+    and any authored HDR10+ metadata. Synthesis resumes after the gap as
+    soon as Dolby Vision metadata is available again. Non-seekable inputs
+    preserve authored HDR10+ without synthesizing metadata.
+
+    Enable this only for an HDR10+ display without Dolby Vision support.
+    On Android this requires ``--vo=mediacodec_embed`` or the Android
+    direct-output preference, direct MediaCodec decoding, and an HDR10+-capable
+    hardware decoder. Explicitly requiring FEL disables Profile 7 conversion.
+    FFmpeg must provide ``dovi_rpu=convert=hdr10plus``
+    and, for separate enhancement tracks, ``dovi_split=mode=rpu``.
+
 ``--demuxer-dovi-profile7=<preserve|hdr10|p81|auto|auto-hdr10>``
     Select how Dolby Vision Profile 7 is demuxed (default: ``preserve``).
 
@@ -4200,8 +4269,9 @@ Demuxer
         enhancement layer. This requires an independently decodable base
         layer. If the conversion filter or its options are unavailable, fall
         back to that HDR10 base layer. Other initialization errors are reported
-        without trying another mode. Profile 7 sources that store the base and
-        enhancement layers in separate tracks also use the HDR10 base track.
+        without trying another mode. For separate tracks, ``dovi_split=mode=rpu``
+        extracts the enhancement track's metadata. Only metadata with a matching
+        presentation timestamp is attached to a base picture.
 
     ``auto``
         On Android, choose native Profile 7, Profile 8.1 or HDR10 according to
@@ -7461,7 +7531,11 @@ them.
     Needs to be set by the embedding application if the dimensions change during
     runtime (i.e. if the device is rotated), via the surfaceChanged callback.
 
-    Android with ``--gpu-context=android`` only.
+    With ``--vo=mediacodec_embed``, set this to the full viewport to obtain
+    ``android-video-rect``. Keep the viewport size independent of the video
+    Surface's placement.
+
+    Android only.
 
 ``--android-vulkan-aimagereader-backend=<auto|direct|compute|fragment>``
     Select how Android MediaCodec ``AHardwareBuffer`` frames are imported for
@@ -7489,17 +7563,18 @@ them.
     Android Vulkan while using the MediaCodec hardware decoder only.
 
 ``--android-dovi-fel=<no|require|auto>``
-    Select dual hardware MediaCodec decoding and Vulkan FEL reconstruction for
+    Select dual hardware MediaCodec decoding and GPU FEL reconstruction for
     Android Dolby Vision Profile 7. The default is ``no``.
 
     ``require``
         Require ``--demuxer-dovi-profile7=preserve``. Playback fails if either
-        MediaCodec decoder, 10-bit Vulkan import or FEL reconstruction fails.
+        MediaCodec decoder, 10-bit GPU import or FEL reconstruction fails.
 
     ``auto``
         For seekable Profile 7 input with an enhancement layer, try supported
-        native output, then Vulkan FEL with independent MediaCodec decoders.
-        The Vulkan attempt selects ``gpu-next`` for that track. During gaps in
+        native output, then FEL with independent MediaCodec decoders. On
+        32-bit TCL G08, UHD playback skips the dual decoder attempt.
+        FEL selects ``gpu-next`` for that track. During gaps in
         the enhancement layer, it can render the compatible base layer, using
         Profile 8.1 when the frame has convertible Dolby Vision metadata.
         Reconstruction resumes when the layers match again. If the best
@@ -7515,6 +7590,17 @@ them.
     and is incompatible with FEL. Android 10 or newer is required to verify
     hardware-accelerated decoder selection. MEL frames have no residual to
     reconstruct.
+
+``--android-prefer-direct-video-output=<yes|no>``
+    Prefer ``mediacodec_embed`` for Android video that can be decoded directly
+    to the embedding Surface. This requires a separate OSD Surface. If direct
+    output is unavailable, use the configured video output. Dolby Vision
+    continues to follow ``--android-dolby-vision-output``. Default: ``no``.
+
+``--android-dolby-vision-peak=<nits>``
+    Desired HDR peak reported by the Android display for Profile 5 GPU
+    mapping. Zero (default) uses the renderer defaults. An explicit
+    ``--target-peak`` takes precedence. SDR outputs are unaffected.
 
 ``--android-dolby-vision-output=<configured|direct>``
     Select how Dolby Vision video tracks are sent to an Android rendering

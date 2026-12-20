@@ -67,6 +67,7 @@
 #include "osdep/getpid.h"
 #include "video/out/vo.h"
 #include "video/csputils.h"
+#include "video/decode/vd_lavc.h"
 #include "video/hwdec.h"
 #include "audio/aframe.h"
 #include "audio/format.h"
@@ -2260,6 +2261,13 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
     struct mp_codec_params p =
         track->stream ? *track->stream->codec : (struct mp_codec_params){0};
 
+    if (p.dv_hdr10plus_conversion && track->dec) {
+        enum vd_hdr10plus_state state;
+        if (mp_decoder_wrapper_control(track->dec, VDCTRL_GET_HDR10PLUS_STATE,
+                                       &state) == CONTROL_OK)
+            p.dv_hdr10plus_conversion = state == VD_HDR10PLUS_SYNTHESIZING;
+    }
+
     bool has_rg = track->stream && track->stream->codec->replaygain_data;
     struct replaygain_data rg = has_rg ? *track->stream->codec->replaygain_data
                                        : (struct replaygain_data){0};
@@ -2329,6 +2337,8 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
                         .unavailable = !p.decoder},
         {"decoder-desc", SUB_PROP_STR(p.decoder_desc),
                         .unavailable = !p.decoder_desc},
+        {"decoder-component", SUB_PROP_STR(p.decoder_component),
+                        .unavailable = !p.decoder_component},
         {"codec",       SUB_PROP_STR(p.codec),
                         .unavailable = !p.codec},
         {"codec-desc",  SUB_PROP_STR(p.codec_desc),
@@ -2369,6 +2379,9 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
                         .unavailable = !p.source_dv_profile},
         {"source-dolby-vision-level", SUB_PROP_INT(p.source_dv_level),
                         .unavailable = !p.source_dv_profile},
+        {"dolby-vision-hdr10plus-conversion",
+                        SUB_PROP_BOOL(p.dv_hdr10plus_conversion),
+                        .unavailable = !p.dv_hdr10plus_conversion},
         {"metadata", SUB_PROP_KEYVALUE_LIST(tag_list),
                         .unavailable = !tags->num_keys},
         {0}
@@ -3212,6 +3225,15 @@ static int mp_property_android_gpu_output_switch(void *ctx,
     return m_property_bool_ro(action, arg, true);
 }
 
+static int mp_property_android_direct_output_failed(void *ctx,
+                                                    struct m_property *prop,
+                                                    int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    return m_property_bool_ro(action, arg, track && track->android_direct_output_failed);
+}
+
 static int mp_property_android_surface_frame(void *ctx, struct m_property *prop,
                                              int action, void *arg)
 {
@@ -3228,6 +3250,24 @@ static int mp_property_android_surface_frame(void *ctx, struct m_property *prop,
     *(char **)arg = talloc_asprintf(NULL, "%"PRId64":%d:%d",
                                    frame.token, frame.width, frame.height);
     return M_PROPERTY_OK;
+}
+
+static int mp_property_android_video_rect(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    if (action != M_PROPERTY_GET)
+        return m_property_strdup_ro(action, arg, "");
+
+    MPContext *mpctx = ctx;
+    struct vo_android_video_rect rect;
+    if (!mpctx->video_out ||
+        !vo_get_android_video_rect(mpctx->video_out, mpctx->opts->vo, &rect))
+        return M_PROPERTY_UNAVAILABLE;
+
+    char buf[72];
+    snprintf(buf, sizeof(buf), "%d:%d:%d:%d:%d:%d", rect.width, rect.height,
+             rect.rect.x0, rect.rect.y0, rect.rect.x1, rect.rect.y1);
+    return m_property_strdup_ro(action, arg, buf);
 }
 #endif
 
@@ -3375,38 +3415,45 @@ static int mp_property_motion_info(void *ctx, struct m_property *p, int action,
     return m_property_read_sub(props, action, arg);
 }
 
-static bool get_dovi_fel_state(MPContext *mpctx, uint64_t *frames)
+static enum vo_dovi_output get_dovi_fel_state(MPContext *mpctx, uint64_t *frames)
 {
     struct vo *vo = mpctx->video_out;
     if (!vo || !vo_has_rendered_frame(vo))
-        return false;
+        return VO_DOVI_NONE;
 
     mp_mutex_lock(&vo->params_mutex);
-    bool active = vo->dovi_fel_active;
+    enum vo_dovi_output output = vo->dovi_output;
     if (frames)
         *frames = vo->dovi_fel_frames;
     mp_mutex_unlock(&vo->params_mutex);
-    return active;
+    return output;
 }
 
 static int mp_property_dovi_fel_active(void *ctx, struct m_property *p, int action,
                                       void *arg)
 {
-    return m_property_bool_ro(action, arg, get_dovi_fel_state(ctx, NULL));
+    return m_property_bool_ro(action, arg, get_dovi_fel_state(ctx, NULL) == VO_DOVI_FEL);
 }
 
 static int mp_property_dovi_fel_p81_active(void *ctx, struct m_property *p,
                                            int action, void *arg)
 {
-    MPContext *mpctx = ctx;
-    struct vo *vo = mpctx->video_out;
-    bool active = false;
-    if (vo) {
-        mp_mutex_lock(&vo->params_mutex);
-        active = vo->dovi_fel_p81;
-        mp_mutex_unlock(&vo->params_mutex);
-    }
-    return m_property_bool_ro(action, arg, active);
+    return m_property_bool_ro(action, arg, get_dovi_fel_state(ctx, NULL) == VO_DOVI_P81);
+}
+
+static int mp_property_dovi_fel_output(void *ctx, struct m_property *p,
+                                      int action, void *arg)
+{
+    static const char *const names[] = {
+        [VO_DOVI_FEL] = "fel",
+        [VO_DOVI_ZERO_RESIDUAL] = "zero-residual",
+        [VO_DOVI_P81] = "p81",
+        [VO_DOVI_HDR10] = "hdr10",
+    };
+    const char *output = names[get_dovi_fel_state(ctx, NULL)];
+    if (!output && action != M_PROPERTY_GET_TYPE)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_strdup_ro(action, arg, output);
 }
 
 static int mp_property_dovi_fel_info(void *ctx, struct m_property *p, int action,
@@ -3418,7 +3465,7 @@ static int mp_property_dovi_fel_info(void *ctx, struct m_property *p, int action
     }
     MPContext *mpctx = ctx;
     uint64_t frames;
-    if (!get_dovi_fel_state(mpctx, &frames))
+    if (get_dovi_fel_state(mpctx, &frames) != VO_DOVI_FEL)
         return M_PROPERTY_UNAVAILABLE;
 
     struct track *track = mpctx->current_track[0][STREAM_VIDEO];
@@ -3450,6 +3497,19 @@ static int mp_property_perf_info(void *ctx, struct m_property *p, int action,
     }
     }
     return M_PROPERTY_NOT_IMPLEMENTED;
+}
+
+static int mp_property_dovi_p5_fallback_reason(void *ctx, struct m_property *p,
+                                              int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    const char *reason = track && track->stream && track->stream->codec &&
+                         track->stream->codec->dv_profile == 5
+                       ? track->android_dovi_vulkan_failure : NULL;
+    if (!reason && action != M_PROPERTY_GET_TYPE)
+        return M_PROPERTY_UNAVAILABLE;
+    return m_property_strdup_ro(action, arg, reason);
 }
 
 static int mp_property_dovi_fel_fallback_reason(void *ctx, struct m_property *p,
@@ -4365,19 +4425,33 @@ static int mp_property_keylist(void *ctx, struct m_property *prop,
     return M_PROPERTY_NOT_IMPLEMENTED;
 }
 
-static int get_decoder_entry(int item, int action, void *arg, void *ctx)
+static int get_codec_entry(struct mp_decoder_entry *entry, int action,
+                           void *arg, bool decoder)
 {
-    struct mp_decoder_list *codecs = ctx;
-    struct mp_decoder_entry *c = &codecs->entries[item];
+    bool mediacodec = decoder &&
+                      mp_decoder_supports_mediacodec_name(entry->decoder);
 
     struct m_sub_property props[] = {
-        {"codec",       SUB_PROP_STR(c->codec)},
-        {"driver" ,     SUB_PROP_STR(c->decoder)},
-        {"description", SUB_PROP_STR(c->desc)},
+        {"codec",       SUB_PROP_STR(entry->codec)},
+        {"driver",      SUB_PROP_STR(entry->decoder)},
+        {"description", SUB_PROP_STR(entry->desc)},
+        {decoder ? "mediacodec" : NULL, SUB_PROP_BOOL(mediacodec)},
         {0}
     };
 
     return m_property_read_sub(props, action, arg);
+}
+
+static int get_decoder_entry(int item, int action, void *arg, void *ctx)
+{
+    struct mp_decoder_list *codecs = ctx;
+    return get_codec_entry(&codecs->entries[item], action, arg, true);
+}
+
+static int get_encoder_entry(int item, int action, void *arg, void *ctx)
+{
+    struct mp_decoder_list *codecs = ctx;
+    return get_codec_entry(&codecs->entries[item], action, arg, false);
 }
 
 static int mp_property_decoders(void *ctx, struct m_property *prop,
@@ -4408,7 +4482,7 @@ static int mp_property_encoders(void *ctx, struct m_property *prop,
     struct mp_decoder_list *codecs = talloc_zero(NULL, struct mp_decoder_list);
     mp_add_lavc_encoders(codecs);
     int r = m_property_read_list(action, arg, codecs->num_entries,
-                                 get_decoder_entry, codecs);
+                                 get_encoder_entry, codecs);
     talloc_free(codecs);
     return r;
 }
@@ -5232,13 +5306,17 @@ static const struct m_property mp_properties_base[] = {
         mp_property_android_video_surface_transform},
 #if HAVE_ANDROID
     {"android-video-surface-frame", mp_property_android_surface_frame},
+    {"android-video-rect", mp_property_android_video_rect},
     {"android-gpu-output-switch-supported", mp_property_android_gpu_output_switch},
+    {"android-direct-video-output-failed", mp_property_android_direct_output_failed},
 #endif
     {"vo-passes", mp_property_vo_passes},
     {"motion-interpolation-info", mp_property_motion_info},
+    {"dolby-vision-p5-fallback-reason", mp_property_dovi_p5_fallback_reason},
     {"dolby-vision-fel-active", mp_property_dovi_fel_active},
     {"dolby-vision-fel-p81-active", mp_property_dovi_fel_p81_active},
     {"dolby-vision-fel-info", mp_property_dovi_fel_info},
+    {"dolby-vision-fel-output", mp_property_dovi_fel_output},
     {"dolby-vision-fel-fallback-reason", mp_property_dovi_fel_fallback_reason},
     {"perf-info", mp_property_perf_info},
     {"current-vo", mp_property_vo},
@@ -5389,7 +5467,8 @@ static const char *const *const mp_event_property_change[] = {
       "secondary-sub-end", "sub-lines", "secondary-sub-lines", "video-out-params",
       "video-dec-params", "video-params", "deinterlace-active", "video-target-params",
       "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
-      "dolby-vision-fel-fallback-reason"),
+      "dolby-vision-fel-output", "dolby-vision-fel-p81-active",
+      "dolby-vision-p5-fallback-reason", "dolby-vision-fel-fallback-reason"),
     E(MP_EVENT_DURATION_UPDATE, "duration", "hls-ad-timeline"),
     E(MPV_EVENT_VIDEO_RECONFIG, "video-out-params", "video-params",
       "video-format", "video-codec", "video-bitrate", "dwidth", "dheight",
@@ -5397,8 +5476,10 @@ static const char *const *const mp_event_property_change[] = {
       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
       "window-id", "track-list", "current-tracks", "current-window-scale",
       "android-video-surface-transform-active", "android-video-surface-frame",
+      "android-video-rect",
       "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
-      "dolby-vision-fel-fallback-reason"),
+      "dolby-vision-fel-output", "dolby-vision-fel-p81-active",
+      "dolby-vision-p5-fallback-reason", "dolby-vision-fel-fallback-reason"),
     E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
       "samplerate", "channels", "audio", "volume", "volume-gain", "mute",
       "current-ao", "audio-codec-name", "audio-params", "track-list", "current-tracks",
@@ -5419,7 +5500,7 @@ static const char *const *const mp_event_property_change[] = {
     E(MP_EVENT_OSD_RESIZE, "osd-width", "osd-height", "osd-par", "osd-dimensions"),
     E(MP_EVENT_WIN_STATE, "display-names", "display-fps", "display-width",
       "display-height", "android-video-surface-transform-active",
-      "android-video-surface-frame"),
+      "android-video-surface-frame", "android-video-rect"),
     E(MP_EVENT_WIN_STATE2, "display-hidpi-scale"),
     E(MP_EVENT_FOCUS, "focused"),
     E(MP_EVENT_AMBIENT_LIGHTING_CHANGED, "ambient-light"),
@@ -8062,14 +8143,21 @@ static void set_gpu_output_options(struct m_config *config,
 static bool init_android_gpu_video_output(struct MPContext *mpctx,
                                           struct track *track,
                                           struct mp_image_params *params,
-                                          int64_t retained_video_wid)
+                                          int64_t retained_video_wid,
+                                          bool probe_vulkan)
 {
-    if (!try_reinit_video_chain(mpctx, track, retained_video_wid))
+    if (!try_reinit_video_chain(mpctx, track, retained_video_wid, probe_vulkan))
         return false;
-    if (vo_reconfig(mpctx->video_out, params) < 0) {
+    struct vo *vo = mpctx->video_out;
+    if ((probe_vulkan &&
+         (!vo->context_name || strcmp(vo->context_name, "androidvk") != 0)) ||
+        vo_reconfig(vo, params) < 0)
+    {
         uninit_video_out(mpctx);
         return false;
     }
+    if (probe_vulkan)
+        track->android_dovi_vulkan_failure = NULL;
     mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
     return true;
 }
@@ -8133,11 +8221,11 @@ static void cmd_android_set_gpu_output(void *p)
     uninit_video_out(mpctx);
     set_gpu_output_options(config, options, MP_ARRAY_SIZE(options), false);
     cmd->success = init_android_gpu_video_output(mpctx, track, &params,
-                                                 retained_video_wid);
+                                                 retained_video_wid, vulkan);
     if (!cmd->success) {
         set_gpu_output_options(config, options, MP_ARRAY_SIZE(options), true);
         if (!init_android_gpu_video_output(mpctx, track, &params,
-                                           retained_video_wid)) {
+                                           retained_video_wid, false)) {
             MP_ERR(mpctx, "Failed to restore the previous GPU video output.\n");
             mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
             error_on_track(mpctx, track);
@@ -8158,6 +8246,97 @@ done:
             m_option_free(co->opt, &options[n].old);
         }
     }
+}
+
+static void cmd_android_set_direct_video_output(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    bool enabled = cmd->args[0].v.b;
+    bool restoring = cmd->args[1].v.b;
+    cmd->success = false;
+    handle_option_callbacks(mpctx);
+
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    struct mp_vo_opts *opts = mpctx->opts->vo;
+    bool can_switch = !mpctx->stop_play && mpctx->playback_initialized &&
+                      mpctx->vo_chain && track && !track->attached_picture &&
+                      !track->is_external && mpctx->vo_chain->track == track &&
+                      mpctx->video_out && opts->WinID != 0 && opts->WinID != -1;
+    if (!can_switch && !restoring)
+        return;
+
+    bool previous = opts->android_prefer_direct_video_output;
+    if (enabled == previous) {
+        cmd->success = true;
+        return;
+    }
+
+    bool failed = track && track->android_direct_output_failed;
+    if (can_switch && enabled)
+        track->android_direct_output_failed = false;
+    bool *preference = &opts->android_prefer_direct_video_output;
+    *preference = enabled;
+    if (can_switch && enabled && prefers_android_direct_output(mpctx, track) &&
+        (opts->android_osd_wid == 0 || opts->android_osd_wid == -1))
+    {
+        if (!restoring) {
+            *preference = previous;
+            track->android_direct_output_failed = failed;
+            return;
+        }
+        can_switch = false;
+    }
+    // Rollback must restore the policy even while its Surfaces are detached.
+    if (!can_switch || !android_video_output_changed(mpctx, track)) {
+        m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        cmd->success = true;
+        return;
+    }
+
+    double pts = get_current_time(mpctx);
+    if (!mpctx->demuxer || !mpctx->demuxer->seekable || pts == MP_NOPTS_VALUE) {
+        if (restoring) {
+            m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+            cmd->success = true;
+        } else {
+            *preference = previous;
+            track->android_direct_output_failed = failed;
+        }
+        return;
+    }
+
+    bool direct = should_use_android_direct_output(mpctx, track);
+    int64_t wid = vo_get_video_frame_wid(mpctx->video_out);
+    uninit_video_out(mpctx);
+    m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+    // The two outputs negotiate different decoder formats after the seek.
+    cmd->success = try_reinit_video_chain(mpctx, track, wid, false) &&
+                   direct == is_android_direct_output_active(mpctx);
+    if (!cmd->success) {
+        uninit_video_out(mpctx);
+        *preference = previous;
+        track->android_direct_output_failed = failed;
+        m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        bool recovered = try_reinit_video_chain(mpctx, track, wid, false);
+        if (restoring) {
+            *preference = enabled;
+            if (enabled && direct)
+                track->android_direct_output_failed = true;
+            m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        }
+        if (!recovered) {
+            MP_ERR(mpctx, "Failed to restore the previous Android video output.\n");
+            mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+            error_on_track(mpctx, track);
+            handle_force_window(mpctx, true);
+        }
+    }
+    if (mpctx->vo_chain && !mpctx->seek.type) {
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, pts, MPSEEK_EXACT, 0);
+        execute_queued_seek(mpctx);
+    }
+    mp_wakeup_core(mpctx);
 }
 
 static void cmd_android_surface_frame(void *p)
@@ -8888,6 +9067,8 @@ const struct mp_cmd_def mp_cmds[] = {
     { "android-video-geometry-clear", cmd_android_video_geometry_clear },
     { "android-set-gpu-output", cmd_android_set_gpu_output,
         { {"gpu-next", OPT_BOOL(v.b)}, {"vulkan", OPT_BOOL(v.b)} } },
+    { "android-set-direct-video-output", cmd_android_set_direct_video_output,
+        { {"enabled", OPT_BOOL(v.b)}, {"restore", OPT_BOOL(v.b), OPTDEF_INT(0)} } },
     { "android-surface-frame", cmd_android_surface_frame,
         { {"token", OPT_INT64(v.i64)}, {"width", OPT_INT(v.i)},
           {"height", OPT_INT(v.i)} } },
@@ -9172,11 +9353,15 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         opt_ptr == &opts->vo->android_osd_wid;
     bool update_dovi_output =
         opt_ptr == &opts->vo->android_dolby_vision_output;
+    bool update_prefer_direct =
+        opt_ptr == &opts->vo->android_prefer_direct_video_output;
     if (update_window || update_android_osd || update_dovi_output ||
         hwdec_changed)
         mpctx->android_dolby_vision_direct_failed_track = NULL;
 
     struct track *video_track = mpctx->current_track[0][STREAM_VIDEO];
+    if (video_track && hwdec_changed)
+        video_track->android_direct_output_failed = false;
     // A late Surface update must not revive a canceled pending track.
     if (video_track && !mpctx->vo_chain && mpctx->stop_play) {
         mp_wakeup_core(mpctx);
@@ -9184,9 +9369,7 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
     }
     bool should_use_direct =
         should_use_android_direct_output(mpctx, video_track);
-    bool wants_direct =
-        should_use_direct ||
-        wants_android_direct_output(mpctx, video_track);
+    bool wants_direct = wants_android_direct_output(mpctx, video_track);
     bool direct_active =
         is_android_direct_output_active(mpctx);
     bool video_surface_ready =
@@ -9198,8 +9381,8 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
 
     bool restore_video =
         video_track &&
-        (update_window || update_dovi_output || hwdec_changed ||
-         (update_android_osd && wants_direct));
+        (update_window || update_dovi_output || update_prefer_direct ||
+         hwdec_changed || (update_android_osd && (wants_direct || should_use_direct)));
 
     // The VO can outlive a failed decoder. Restore its selected track when
     // applying a new decoding or output policy, once its Surfaces are ready.
@@ -9234,7 +9417,8 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
 
     bool update_vo_in_place =
         update_window || update_android_osd;
-    bool update_direct_policy = update_dovi_output || hwdec_changed;
+    bool update_direct_policy = update_dovi_output || update_prefer_direct ||
+                                hwdec_changed;
     // A live direct VO can keep drawing without OSD, but its replacement
     // needs the OSD Surface during preinit.
     bool reselect_direct_output =
@@ -9248,9 +9432,13 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         return false;
     }
     bool direct_output_unchanged =
-        update_dovi_output && !reselect_direct_output;
+        (update_dovi_output || update_prefer_direct) && !reselect_direct_output;
+    // Release the previous MediaCodec producer before reusing its output.
+    bool replace_decoder_surface =
+        HAVE_ANDROID && video_track && hwdec_changed &&
+        vd_lavc_hwdec_selection_changed(opts, opt_ptr);
     bool rebuild_video_out =
-        reselect_direct_output ||
+        replace_decoder_surface || reselect_direct_output ||
         (!hwdec_changed &&
          !direct_output_unchanged &&
          (!update_vo_in_place ||
@@ -9277,7 +9465,7 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         struct mp_pin *filter_src =
             mpctx->vo_chain ? mpctx->vo_chain->filter_src : NULL;
         int64_t retained_video_wid = 0;
-        if (update_dovi_output && !wait_for_surfaces &&
+        if ((update_dovi_output || update_prefer_direct) && !wait_for_surfaces &&
             video_track && !filter_src)
             retained_video_wid = vo_get_video_frame_wid(mpctx->video_out);
         uninit_video_out(mpctx);
@@ -9312,6 +9500,13 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
     struct m_config_option *co = callback->co;
     void *opt_ptr = co ? co->data : NULL;
     uint64_t flags = callback->flags;
+    bool hwdec_selection_changed =
+        vd_lavc_hwdec_selection_changed(opts, opt_ptr);
+
+    // MediaCodec component and class options inherit UPDATE_VD. Use the
+    // hardware decoder path so the output Surface is also replaced.
+    if (hwdec_selection_changed && (flags & UPDATE_VD))
+        flags = (flags & ~UPDATE_VD) | UPDATE_HWDEC;
 
     if (flags & UPDATE_TERM)
         mp_update_logging(mpctx, false);
@@ -9356,11 +9551,14 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
         struct mp_decoder_wrapper *dec = track ? track->dec : NULL;
         // Changing fallback policy cannot change an active hardware decoder's
         // output. Avoid reopening its codec or retrying direct Android output.
-        if (dec && mp_decoder_wrapper_control(dec, VDCTRL_UPDATE_HWDEC_POLICY,
-                                               NULL) == CONTROL_OK)
+        if (dec && !hwdec_selection_changed &&
+            mp_decoder_wrapper_control(dec, VDCTRL_UPDATE_HWDEC_POLICY,
+                                       NULL) == CONTROL_OK)
             flags &= ~UPDATE_HWDEC;
     }
 
+    // Recover only a track that failed under the previous decoder policy.
+    bool no_video_track = !mpctx->current_track[0][STREAM_VIDEO];
     bool video_chain_reinitialized = false;
     if (flags & UPDATE_VO) {
         video_chain_reinitialized =
@@ -9412,6 +9610,12 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
             // filter chain might not change (which normally triggers this), but
             // hwdec will.
             mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
+        } else if (!track && no_video_track &&
+                   (!co || strcmp(co->name, "hwdec") == 0 ||
+                    strcmp(co->name, "hwdec-codecs") == 0 ||
+                    hwdec_selection_changed))
+        {
+            retry_failed_video_decoder(mpctx);
         }
     }
 
@@ -9423,12 +9627,19 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
     if (flags & UPDATE_DEMUXER)
         mpctx->demuxer_changed = true;
 
-    if (flags & UPDATE_AD && mpctx->ao_chain) {
-        uninit_audio_chain(mpctx);
-        // An encoded-output policy change must negotiate a fresh AO format.
-        if (co && strcmp(co->name, "audio-spdif") == 0)
-            uninit_audio_out(mpctx);
-        reinit_audio_chain(mpctx);
+    if (flags & UPDATE_AD) {
+        bool audio_policy_changed = co &&
+            (strcmp(co->name, "audio-software-only") == 0 ||
+             strcmp(co->name, "audio-decoder-mode") == 0 ||
+             strcmp(co->name, "ad-mediacodec") == 0);
+        if (audio_policy_changed) {
+            reinit_audio_decoder_policy(mpctx);
+        } else if (mpctx->ao_chain) {
+            uninit_audio_chain(mpctx);
+            if (co && strcmp(co->name, "audio-spdif") == 0)
+                uninit_audio_out(mpctx);
+            reinit_audio_chain(mpctx);
+        }
     }
 
     if (flags & UPDATE_VD && mpctx->vo_chain) {

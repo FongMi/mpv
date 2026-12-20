@@ -9,6 +9,9 @@ from vo_android_frame import function
 
 
 def generate(root, output):
+    vo = (root / "video/out/vo.h").read_text(encoding="utf-8")
+    output.with_name("dovi_fel_types.h").write_text(
+        re.search(r"enum vo_dovi_output \{.*?\n\};", vo, re.S)[0], encoding="utf-8")
     sources = (
         ("video/hwdec.c", "hwdec_devices_get_n"),
         ("video/out/gpu/hwdec.c", "ra_hwdec_get"),

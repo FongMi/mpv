@@ -505,7 +505,8 @@ static void android_uninit(struct ra_ctx *ctx)
 static bool android_init(struct ra_ctx *ctx)
 {
     struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
-    p->prefer_hdr_output = ctx->vo->extra.prefer_hdr_output;
+    p->prefer_hdr_output = ctx->vo->extra.prefer_hdr_output ||
+                           ctx->vo->extra.android_dovi_fel;
     // The API is optional on older Android versions. Load its owner in the
     // same linker namespace as this renderer.
     p->nativewindow_lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);

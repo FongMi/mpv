@@ -15,6 +15,8 @@
 #define AMEDIA_OK 0
 #define AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE 1
 #define ADATASPACE_UNKNOWN 0
+#define AHARDWAREBUFFER_FORMAT_YCbCr_P010 0x36
+#define AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
 #define EGL_NO_DISPLAY 0
 #define EGL_NO_CONTEXT 0
 #define EGL_NATIVE_BUFFER_ANDROID 1
@@ -37,7 +39,8 @@ typedef int EGLClientBuffer;
 typedef int EGLDisplay;
 typedef int EGLImageKHR;
 typedef struct {
-    unsigned width, height;
+    unsigned width, height, layers, format;
+    uint64_t usage;
 } AHardwareBuffer_Desc;
 struct pollfd {
     int fd, events, revents;
@@ -92,6 +95,7 @@ static struct mp_image *vk_current;
 static bool vk_release_failed;
 static AImage image;
 static AHardwareBuffer buffer;
+static AHardwareBuffer_Desc desc = {.width = 1280, .height = 720};
 static struct mp_image *mp_image_new_ref(struct mp_image *p)
 {
     return p;
@@ -197,7 +201,7 @@ static void delete_gl(AImage *p)
 static void describe(AHardwareBuffer *b, AHardwareBuffer_Desc *d)
 {
     assert(b == &buffer);
-    *d = (AHardwareBuffer_Desc){1280, 720};
+    *d = desc;
 }
 
 static void log_data_space_mismatch(struct ra_hwdec_mapper *m, int d)
@@ -359,6 +363,26 @@ int main(int argc, char **argv)
             mapper.src->hw_device_ref = &frame;
             acquire_status = AMEDIA_OK;
             assert(mapper_map(&mapper) == 0 && vk_current == mapper.src);
+        } else {
+            AVBufferRef device = {.buffer = &owner};
+            owner.hwctx.av_device_ref = &device;
+            hwdec.role = HWDEC_ROLE_DOVI_BL;
+            mapper.src = &frames[0];
+            mapper.src->hw_device_ref = &device;
+            int deleted = delete_calls;
+            int mapped = map_calls;
+            desc.layers = 1;
+            desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+            assert(mapper_map(&mapper) == -1);
+            desc.format = AHARDWAREBUFFER_FORMAT_YCbCr_P010;
+            desc.layers = 2;
+            assert(mapper_map(&mapper) == -1);
+            desc.layers = 1;
+            desc.usage = 0;
+            assert(mapper_map(&mapper) == -1);
+            assert(delete_calls == deleted + 3 && map_calls == mapped);
+            desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+            assert(mapper_map(&mapper) == 0 && fresh.gl_source_frame == mapper.src);
         }
         printf("AImageReader backend=%d: identity, fatal unavailable, pending and "
                "errors passed\n",

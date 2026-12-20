@@ -171,6 +171,13 @@ struct vo_android_surface_frame {
     int height;
 };
 
+struct vo_android_video_rect {
+    int64_t wid;
+    int width;
+    int height;
+    struct mp_rect rect;
+};
+
 // VOCTRL_UPDATE_PLAYBACK_STATE
 struct voctrl_playback_state {
     bool taskbar_progress;
@@ -273,7 +280,10 @@ struct vo_extra {
     void *wakeup_ctx;
     bool prefer_hdr_output;
     bool native_dovi_sink; // This output was selected for native Dolby Vision.
-    bool android_dovi_fel; // Use the Android Vulkan context for this output.
+    bool android_dovi_p5; // Require gpu-next even with the legacy VO configured.
+    bool android_dovi_gles; // Vulkan failed for this track.
+    bool android_dovi_vulkan_probe; // An explicit switch must open Vulkan.
+    bool android_dovi_fel; // Require two Android MediaCodec surfaces.
     int64_t retained_video_wid; // Surface with a buffer from the previous VO
 };
 
@@ -533,6 +543,14 @@ struct vo_driver {
     const struct m_sub_options *global_opts;
 };
 
+enum vo_dovi_output {
+    VO_DOVI_NONE,
+    VO_DOVI_FEL,
+    VO_DOVI_ZERO_RESIDUAL,
+    VO_DOVI_P81,
+    VO_DOVI_HDR10,
+};
+
 struct vo {
     const struct vo_driver *driver;
     struct mp_log *log; // Using e.g. "[vo/vdpau]" as prefix
@@ -572,8 +590,7 @@ struct vo {
     // Whether the VO sets the max_pq_y/avg_pq_y fields on draw_frame.
     bool has_peak_detect_values;
     // Whether the current video is being submitted through the dual-decoder FEL path.
-    bool dovi_fel_active;
-    bool dovi_fel_p81;
+    enum vo_dovi_output dovi_output;
     uint64_t dovi_fel_frames;
     // Target display parameters (VO is responsible for re-/setting)
     struct mp_image_params *target_params;
@@ -614,6 +631,10 @@ void vo_android_publish_surface_frame(struct vo *vo,
     const struct vo_android_surface_frame *frame);
 void vo_get_android_surface_frame(struct vo *vo, const struct mp_vo_opts *opts,
     struct vo_android_surface_frame *frame);
+void vo_android_publish_video_rect(struct vo *vo,
+    const struct vo_android_video_rect *rect);
+bool vo_get_android_video_rect(struct vo *vo, const struct mp_vo_opts *opts,
+    struct vo_android_video_rect *rect);
 bool vo_get_android_video_surface_transform(struct vo *vo);
 #endif
 bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts);

@@ -2361,7 +2361,7 @@ static void pair_dovi_tracks(demuxer_t *demuxer)
         bl_sh->codec->source_dv_profile = el_sh->codec->dv_profile;
         bl_sh->codec->source_dv_level = el_sh->codec->dv_level;
         struct mp_dovi_split *split =
-            mp_dovi_split_create_layered_hdr10plus(demuxer, bl_sh, el_sh, mode);
+            mp_dovi_split_create_layered(demuxer, bl_sh, el_sh, mode);
         if (split) {
             bl_track->dovi_split = split;
             el_track->dovi_layered_source = split;

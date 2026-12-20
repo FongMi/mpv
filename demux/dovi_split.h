@@ -69,7 +69,7 @@ struct demux_packet *mp_dovi_split_dispatch(struct mp_dovi_split *s,
                                             struct demux_packet *bl_dp);
 
 // Optional conversion for a container-verified pair of independent BL/EL tracks.
-struct mp_dovi_split *mp_dovi_split_create_layered_hdr10plus(
+struct mp_dovi_split *mp_dovi_split_create_layered(
     struct demuxer *demuxer, struct sh_stream *bl, struct sh_stream *el,
     enum demux_dovi_profile7_mode mode);
 struct sh_stream *mp_dovi_split_layered_base(struct mp_dovi_split *s);

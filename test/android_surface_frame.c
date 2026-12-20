@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -28,6 +29,11 @@
 #define MP_NOPTS_VALUE -1
 #define MP_ERR(vo, ...) ((void)(vo))
 #define MP_VERBOSE(vo, ...) ((void)(vo))
+#define MPMAX(a, b) ((a) > (b) ? (a) : (b))
+#define MPMIN(a, b) ((a) < (b) ? (a) : (b))
+#define MPCLAMP(x, lo, hi) MPMIN(MPMAX(x, lo), hi)
+#define MPSWAP(type, a, b) do { type t = (a); (a) = (b); (b) = t; } while (0)
+#define VO_CAP_ROTATE90 (1 << 0)
 #define MAX_OSD_FAILURES 3
 #define EGL_NO_SURFACE 0
 #define EGL_WIDTH 1
@@ -39,8 +45,13 @@
 #define M_PROPERTY_GET_TYPE 2
 #define M_PROPERTY_OK 1
 #define M_PROPERTY_NOT_IMPLEMENTED -1
+#define M_PROPERTY_UNAVAILABLE -2
 #define CONF_TYPE_STRING 1
 #define CONF_TYPE_BOOL 2
+
+struct mp_rect { int x0, y0, x1, y1; };
+static int mp_rect_w(struct mp_rect rc) { return rc.x1 - rc.x0; }
+static int mp_rect_h(struct mp_rect rc) { return rc.y1 - rc.y0; }
 
 #include "android_surface_frame_types.h"
 
@@ -60,28 +71,41 @@ struct mp_vo_opts {
     struct mpv_node android_surface_frame;
     struct { int w, h; } android_surface_size;
     bool android_video_surface_transform;
+    bool keepaspect, recenter;
+    int unscaled;
+    float margin_x[2], margin_y[2];
+    float zoom, pan_x, pan_y, align_x, align_y, scale_x, scale_y, panscan;
 };
 struct vo_android_state;
 struct vo_internal {
     int lock;
     bool hasframe_rendered, android_video_surface_transform;
     struct vo_android_surface_frame android_surface_frame;
+    struct vo_android_video_rect android_video_rect;
 };
 struct vo;
-struct vo_driver { int (*control)(struct vo *, int, void *); };
+struct vo_driver { int (*control)(struct vo *, int, void *); int caps; };
 struct vo {
     struct mp_vo_opts *opts;
     struct vo_android_state *android;
     struct vo_internal *in;
     struct vo_driver *driver;
     void *priv;
+    struct mp_log *log;
+    struct mp_image_params *params;
+    double monitor_par;
     int dwidth, dheight;
     int params_mutex;
-    bool dovi_fel_active;
+    enum vo_dovi_output dovi_output;
     uint64_t dovi_fel_frames;
     bool want_redraw;
+    struct { bool android_dovi_p5, android_dovi_fel; } extra;
 };
-struct mp_image_params { int unused; };
+struct mp_image_params {
+    int w, h, p_w, p_h, rotate;
+    struct mp_rect crop;
+    bool force_window;
+};
 struct ra_ctx_fns { const char *type; };
 struct ra_swapchain;
 struct ra_swapchain_fns {
@@ -97,7 +121,6 @@ struct ra_ctx {
 };
 struct gpu_ctx { struct ra_ctx *ra_ctx; };
 typedef void *pl_swapchain;
-struct mp_rect { int x0, y0, x1, y1; };
 struct mp_osd_res { int w, h, ml, mr, mt, mb; double display_par, video_aspect; };
 struct osd_object { struct mp_osd_res vo_res; bool osd_changed; };
 struct mpv_global { void *client_api; };
@@ -111,7 +134,8 @@ struct priv {
     struct ra_ctx *ra_ctx;
     struct mppl_video *renderer;
     void *stats;
-    bool frame_pending, frame_dovi_fel;
+    bool frame_pending;
+    enum vo_dovi_output frame_dovi_output;
     uint64_t frame_fel_id, last_fel_frame_id;
     void *osd_overlay;
     bool submitted_video;
@@ -138,6 +162,8 @@ struct mp_cmd_ctx { struct MPContext *mpctx; struct mp_cmd_arg args[3]; bool suc
 struct m_property { int unused; };
 struct m_option { int type; };
 
+static void mp_verbose(struct mp_log *log, const char *format, ...) {}
+
 static int m_property_bool_ro(int action, void *arg, bool value)
 {
     if (action == M_PROPERTY_GET_TYPE)
@@ -159,6 +185,17 @@ static char *talloc_asprintf(void *ctx, const char *format, ...)
     vsnprintf(out, 128, format, args);
     va_end(args);
     return out;
+}
+
+static int m_property_strdup_ro(int action, void *arg, const char *value)
+{
+    if (action == M_PROPERTY_GET_TYPE)
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_STRING};
+    else if (action == M_PROPERTY_GET)
+        *(char **)arg = talloc_asprintf(NULL, "%s", value);
+    else
+        return M_PROPERTY_NOT_IMPLEMENTED;
+    return M_PROPERTY_OK;
 }
 
 static int events;
@@ -237,7 +274,7 @@ static void gpu_ctx_resize(void *context, int w, int h)
     (void)context;
     assert(w == 2400 && h == 1080);
 }
-static bool mp_rect_equals(struct mp_rect *a, struct mp_rect *b)
+static bool mp_rect_equals(const struct mp_rect *a, const struct mp_rect *b)
 {
     return a->x0 == b->x0 && a->y0 == b->y0 && a->x1 == b->x1 && a->y1 == b->y1;
 }
@@ -259,7 +296,12 @@ static bool android_osd_overlay_get_size(void *overlay, int *w, int *h)
 {
     (void)overlay; (void)w; (void)h; return false;
 }
-static void vo_report_backend_error(struct vo *vo) { (void)vo; assert(false); }
+static int gpu_errors;
+static void vo_report_backend_error(struct vo *vo)
+{
+    assert(vo->extra.android_dovi_p5 || vo->extra.android_dovi_fel);
+    gpu_errors++;
+}
 static void mp_image_unrefp(struct mp_image **image) { *image = NULL; }
 static int av_mediacodec_release_buffer_status(AVMediaCodecBuffer *buffer, int render)
 {
@@ -384,6 +426,140 @@ static bool event_has_property(const char *const *properties, const char *name)
     return false;
 }
 
+static void expect_dovi_output(struct MPContext *mpctx, const char *expected)
+{
+    char *value = NULL;
+    int ret = mp_property_dovi_fel_output(mpctx, NULL, M_PROPERTY_GET, &value);
+    if (expected) {
+        assert(ret == M_PROPERTY_OK && value && !strcmp(value, expected));
+        free(value);
+    } else {
+        assert(ret == M_PROPERTY_UNAVAILABLE && !value);
+    }
+    bool active;
+    ret = mp_property_dovi_fel_p81_active(mpctx, NULL, M_PROPERTY_GET, &active);
+    assert(ret == M_PROPERTY_OK);
+    assert(active == (expected && !strcmp(expected, "p81")));
+}
+
+static void test_dovi_properties(void)
+{
+    const char *names[] = {
+        "dolby-vision-fel-output", "dolby-vision-fel-p81-active", NULL,
+    };
+    for (int n = 0; names[n]; n++) {
+        assert(event_has_property(event_MPV_EVENT_TICK, names[n]));
+        assert(event_has_property(event_MPV_EVENT_VIDEO_RECONFIG, names[n]));
+        assert(!event_has_property(event_MP_EVENT_WIN_RESIZE, names[n]));
+    }
+
+    struct vo_internal core = {.hasframe_rendered = true};
+    struct priv driver = {.frame_dovi_output = VO_DOVI_P81};
+    struct vo vo = {.in = &core, .priv = &driver};
+    struct MPContext player = {.video_out = &vo};
+    publish_dovi_fel_info(&vo, true);
+    expect_dovi_output(&player, "p81");
+    driver.frame_dovi_output = VO_DOVI_FEL;
+    publish_dovi_fel_info(&vo, true);
+    expect_dovi_output(&player, "fel");
+    publish_dovi_fel_info(&vo, false);
+    expect_dovi_output(&player, NULL);
+
+    // A seek invalidates the old frame before the VO processes its reset.
+    driver.frame_dovi_output = VO_DOVI_P81;
+    publish_dovi_fel_info(&vo, true);
+    expect_dovi_output(&player, "p81");
+    core.hasframe_rendered = false;
+    expect_dovi_output(&player, NULL);
+}
+
+static void expect_video_rect(struct MPContext *mpctx, const char *expected)
+{
+    char *value = NULL;
+    int ret = mp_property_android_video_rect(mpctx, NULL, M_PROPERTY_GET, &value);
+    if (expected) {
+        assert(ret == M_PROPERTY_OK && value && !strcmp(value, expected));
+        free(value);
+    } else {
+        assert(ret == M_PROPERTY_UNAVAILABLE && !value);
+    }
+}
+
+static void test_direct_video_rect(void)
+{
+    struct mp_vo_opts opts = {
+        .WinID = 10, .keepaspect = true, .scale_x = 1, .scale_y = 1,
+    };
+    struct priv state = {.video_wid = 10};
+    struct mp_image_params image = {.w = 1920, .h = 1080, .p_w = 1, .p_h = 1};
+    struct vo_internal core = {0};
+    struct vo_driver driver = {0};
+    struct vo vo = {
+        .in = &core, .opts = &opts, .priv = &state, .driver = &driver,
+        .params = &image, .monitor_par = 1,
+    };
+    struct MPOpts player_opts = {.vo = &opts};
+    struct MPContext player = {.opts = &player_opts, .video_out = &vo};
+    struct m_option type;
+    assert(mp_property_android_video_rect(&player, NULL, M_PROPERTY_GET_TYPE,
+                                          &type) == M_PROPERTY_OK);
+    assert(type.type == CONF_TYPE_STRING);
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, NULL);
+
+    opts.android_surface_size.w = opts.android_surface_size.h = 1000;
+    direct_control(&vo, VOCTRL_EXTERNAL_RESIZE, NULL);
+    expect_video_rect(&player, "1000:1000:0:219:1000:781");
+    int previous_events = events;
+    direct_control(&vo, VOCTRL_SET_PANSCAN, NULL);
+    assert(events == previous_events);
+
+    opts.zoom = 1;
+    opts.pan_x = 0.25;
+    direct_control(&vo, VOCTRL_SET_PANSCAN, NULL);
+    expect_video_rect(&player, "1000:1000:0:-62:2000:1062");
+    assert(events == previous_events + 1);
+
+    opts.zoom = opts.pan_x = 0;
+    opts.android_surface_size.w = 960;
+    opts.android_surface_size.h = 1080;
+    expect_video_rect(&player, NULL);
+    image.crop = (struct mp_rect){480, 0, 1440, 1080};
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, "960:1080:-480:0:1440:1080");
+
+    image = (struct mp_image_params){.w = 720, .h = 480, .p_w = 4, .p_h = 3};
+    opts.android_surface_size.h = 720;
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, "960:720:0:120:960:600");
+
+    opts.WinID = 11;
+    expect_video_rect(&player, NULL);
+    direct_control(&vo, VOCTRL_EXTERNAL_RESIZE, NULL);
+    opts.WinID = 10;
+    expect_video_rect(&player, NULL);
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, "960:720:0:120:960:600");
+    image.force_window = true;
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, NULL);
+
+    // Both coordinates may fit while their difference cannot be a View size.
+    image = (struct mp_image_params){
+        .w = 7680, .h = 4320, .p_w = 1, .p_h = 1,
+        .crop = {3840, 2160, 3841, 2161},
+    };
+    opts.zoom = 9;
+    direct_reconfig(&vo, &image);
+    expect_video_rect(&player, NULL);
+    opts.zoom = 0;
+    direct_control(&vo, VOCTRL_SET_PANSCAN, NULL);
+    expect_video_rect(&player, "960:720:-2764680:-1555200:2764920:1555200");
+
+    assert(event_has_property(event_MP_EVENT_WIN_STATE, "android-video-rect"));
+    assert(event_has_property(event_MPV_EVENT_VIDEO_RECONFIG, "android-video-rect"));
+}
+
 static void test_osd_resize_events(void)
 {
     struct mpv_global global = {0};
@@ -424,6 +600,7 @@ static void test_osd_resize_events(void)
 
 int main(void)
 {
+    test_dovi_properties();
     test_osd_resize_events();
     struct mpv_node values[4];
     struct mpv_node_list list = {.num = 4, .values = values};
@@ -581,8 +758,10 @@ int main(void)
     vo.priv = &driver;
     vo_android_surface_frame_drawn(&vo, 1920, 1080);
     submit_ok = false;
+    vo.extra.android_dovi_p5 = true;
     gpu_next_flip_page(&vo);
-    assert(completed(&vo) == 0 && swaps == 1);
+    assert(completed(&vo) == 0 && swaps == 1 && gpu_errors == 1);
+    vo.extra.android_dovi_p5 = false;
     driver.frame_pending = true;
     vo_android_surface_frame_drawn(&vo, 1920, 1080);
     submit_ok = true;
@@ -591,18 +770,22 @@ int main(void)
 
     // Vulkan reports each reconstructed frame only after a successful submit.
     ctx_fns.type = "vulkan";
-    driver.frame_dovi_fel = true;
+    vo.extra.android_dovi_fel = true;
+    driver.frame_dovi_output = VO_DOVI_FEL;
     driver.frame_fel_id = 1;
     driver.frame_pending = true;
     submit_ok = false;
     gpu_next_flip_page(&vo);
-    assert(!vo.dovi_fel_active && !vo.dovi_fel_frames && !vo.params_mutex);
+    assert(gpu_errors == 2);
+    assert(vo.dovi_output == VO_DOVI_NONE && !vo.dovi_fel_frames && !vo.params_mutex);
     submit_ok = true;
     for (int i = 0; i < 2; i++) {
         driver.frame_pending = true;
         gpu_next_flip_page(&vo);
-        assert(vo.dovi_fel_active && vo.dovi_fel_frames == 1 && !vo.params_mutex);
+        assert(vo.dovi_output == VO_DOVI_FEL && vo.dovi_fel_frames == 1 && !vo.params_mutex);
     }
+    assert(gpu_errors == 2);
+    vo.extra.android_dovi_fel = false;
     ctx_fns.type = "opengl";
 
     // Direct paused resize reuses a usable codec submission, without a second release.
@@ -698,6 +881,7 @@ int main(void)
     assert(completed(&vo) == 13);
     vo_android_uninit(&vo);
     assert(!vo.android && completed(&vo) == 0);
+    test_direct_video_rect();
     puts("Android Surface frame synchronization contracts passed.");
     return 0;
 }

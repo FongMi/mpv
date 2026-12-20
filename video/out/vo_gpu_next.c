@@ -33,6 +33,10 @@
 #include "gpu_next/context.h"
 #include "gpu_next/video.h"
 
+#if HAVE_ANDROID_MEDIA_NDK && HAVE_VULKAN
+#include "hwdec/hwdec_aimagereader_vk.h"
+#endif
+
 #if HAVE_ANDROID
 #include "android_common.h"
 #include "android_osd_overlay.h"
@@ -46,8 +50,7 @@ struct priv {
     struct mppl_video *renderer;
     struct stats_ctx *stats;
     bool frame_pending;
-    bool frame_dovi_fel;
-    bool frame_dovi_p81;
+    enum vo_dovi_output frame_dovi_output;
     uint64_t frame_fel_id;
     uint64_t last_fel_frame_id;
 #if HAVE_ANDROID
@@ -125,7 +128,20 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     struct pl_color_space hint = {0};
     bool external_params = false;
     enum mppl_video_hint hint_mode = mppl_video_get_target_hint(p->renderer, frame, &hint);
-    if (hint_mode == MPPL_VIDEO_HINT_SET) {
+    bool fel_gles = vo->extra.android_dovi_fel && frame->current &&
+                    frame->current->hw_device_ref &&
+                    strcmp(p->ra_ctx->fns->name, "android") == 0;
+    if (fel_gles) {
+        hint.primaries = PL_COLOR_PRIM_BT_2020;
+        hint.transfer = PL_COLOR_TRC_PQ;
+        hint_mode = MPPL_VIDEO_HINT_SET;
+        external_params = set_colorspace_hint(p, &hint);
+        if (!external_params || hint.transfer != PL_COLOR_TRC_PQ) {
+            mppl_video_skip_frame(p->renderer, frame);
+            vo_report_backend_error(vo);
+            return VO_FALSE;
+        }
+    } else if (hint_mode == MPPL_VIDEO_HINT_SET) {
         external_params = set_colorspace_hint(p, &hint);
     } else if (hint_mode == MPPL_VIDEO_HINT_NONE) {
         external_params = set_colorspace_hint(p, NULL);
@@ -136,7 +152,9 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     pl_swapchain pl_sw = get_active_swapchain(p);
     if (!pl_sw || !should_draw || !pl_swapchain_start_frame(pl_sw, &swframe)) {
         mppl_video_skip_frame(p->renderer, frame);
-        if (mppl_video_take_source_capture_error(p->renderer))
+        if (mppl_video_take_source_capture_error(p->renderer) ||
+            ((vo->extra.android_dovi_p5 || vo->extra.android_dovi_fel) &&
+             should_draw && pl_sw))
             vo_report_backend_error(vo);
         return VO_FALSE;
     }
@@ -158,10 +176,22 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     if (backend_error)
         vo_report_backend_error(vo);
     p->frame_pending = true;
-    p->frame_dovi_fel = ok && !backend_error && rendered_video && dovi_fel;
-    p->frame_dovi_p81 = ok && !backend_error && rendered_video &&
-                        frame->current && frame->current->params.dovi_fel_p81;
-    bool reconstructed_fel = p->frame_dovi_fel &&
+    p->frame_dovi_output = VO_DOVI_NONE;
+    if (ok && !backend_error && rendered_video && frame->current) {
+        const struct mp_image_params *params = &frame->current->params;
+        if (dovi_fel) {
+            p->frame_dovi_output = VO_DOVI_FEL;
+        } else if (params->dovi_fel_p81) {
+            p->frame_dovi_output = VO_DOVI_P81;
+        } else if (vo->extra.android_dovi_fel) {
+            // The pair filter consumes an EL without residuals before rendering.
+            if (params->repr.dovi)
+                p->frame_dovi_output = VO_DOVI_ZERO_RESIDUAL;
+            else if (params->color.transfer == PL_COLOR_TRC_PQ)
+                p->frame_dovi_output = VO_DOVI_HDR10;
+        }
+    }
+    bool reconstructed_fel = p->frame_dovi_output == VO_DOVI_FEL &&
         mppl_video_get_dovi_fel_rendered(p->renderer) != previous_fel_frames;
     p->frame_fel_id = reconstructed_fel ? frame->frame_id : 0;
 #if HAVE_ANDROID
@@ -196,16 +226,14 @@ static void publish_motion_info(struct vo *vo, struct mppl_video *renderer)
 static void publish_dovi_fel_info(struct vo *vo, bool submitted)
 {
     struct priv *p = vo->priv;
-    bool active = submitted && p->frame_dovi_fel;
-    bool p81 = submitted && p->frame_dovi_p81;
-    bool new_frame = active && p->frame_fel_id > p->last_fel_frame_id;
+    enum vo_dovi_output output = submitted ? p->frame_dovi_output : VO_DOVI_NONE;
+    bool new_frame = output == VO_DOVI_FEL && p->frame_fel_id > p->last_fel_frame_id;
     // Only the VO thread writes this state.
-    if (active == vo->dovi_fel_active && p81 == vo->dovi_fel_p81 && !new_frame)
+    if (output == vo->dovi_output && !new_frame)
         return;
 
     mp_mutex_lock(&vo->params_mutex);
-    vo->dovi_fel_active = active;
-    vo->dovi_fel_p81 = p81;
+    vo->dovi_output = output;
     if (new_frame) {
         vo->dovi_fel_frames++;
         p->last_fel_frame_id = p->frame_fel_id;
@@ -223,8 +251,11 @@ static void flip_page(struct vo *vo)
         stats_time_start(p->stats, "present-submit");
         submitted = pl_sw && pl_swapchain_submit_frame(pl_sw);
         stats_time_end(p->stats, "present-submit");
-        if (pl_sw && !submitted)
+        if (pl_sw && !submitted) {
             MP_ERR(vo, "Failed presenting frame!\n");
+            if (vo->extra.android_dovi_p5 || vo->extra.android_dovi_fel)
+                vo_report_backend_error(vo);
+        }
         publish_dovi_fel_info(vo, submitted);
         p->frame_pending = false;
     }
@@ -320,8 +351,7 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
     resize(vo);
     mp_mutex_lock(&vo->params_mutex);
     vo->target_params = NULL;
-    vo->dovi_fel_active = false;
-    vo->dovi_fel_p81 = false;
+    vo->dovi_output = VO_DOVI_NONE;
     if (params)
         vo->dovi_fel_frames = 0;
     mp_mutex_unlock(&vo->params_mutex);
@@ -413,11 +443,9 @@ static int control(struct vo *vo, uint32_t request, void *data)
 
     case VOCTRL_RESET:
         mppl_video_reset(p->renderer);
-        p->frame_dovi_fel = false;
-        p->frame_dovi_p81 = false;
+        p->frame_dovi_output = VO_DOVI_NONE;
         mp_mutex_lock(&vo->params_mutex);
-        vo->dovi_fel_active = false;
-        vo->dovi_fel_p81 = false;
+        vo->dovi_output = VO_DOVI_NONE;
         vo->dovi_fel_frames = 0;
         mp_mutex_unlock(&vo->params_mutex);
         publish_motion_info(vo, p->renderer);
@@ -497,21 +525,19 @@ static void load_hwdec_api(void *ctx, struct hwdec_imgfmt_request *params)
     vo_control(ctx, VOCTRL_LOAD_HWDEC_API, params);
 }
 
-static int preinit(struct vo *vo)
+static int init_renderer(struct vo *vo, struct ra_ctx_opts options)
 {
     struct priv *p = vo->priv;
-    struct ra_ctx_opts *ctx_opts = mp_get_config_group(vo, vo->global, &ra_ctx_conf);
-    struct ra_ctx_opts options = *ctx_opts;
-    options.want_alpha = mppl_video_opts_want_alpha(vo->global);
-    if (vo->extra.android_dovi_fel) {
-        static struct m_obj_settings androidvk[] = {{.name = "androidvk"}, {0}};
-        options.context_list = androidvk;
-        options.context_type_list = NULL;
-    }
     p->ra_ctx = ra_ctx_create(vo, options);
-    talloc_free(ctx_opts);
     if (!p->ra_ctx)
         return -1;
+#if HAVE_ANDROID_MEDIA_NDK && HAVE_VULKAN
+    if (vo->extra.android_dovi_fel &&
+        strcmp(p->ra_ctx->fns->name, "androidvk") == 0 &&
+        !aimagereader_vk_available(p->ra_ctx, vo->log,
+            vo->opts->android_vulkan_aimagereader_backend))
+        goto fail;
+#endif
     p->context = gpu_ctx_create(vo->log, p->ra_ctx, vo->probing);
     if (!p->context || !gpu_ctx_create_swapchain(p->context, vo->opts->swapchain_depth))
         goto fail;
@@ -547,6 +573,41 @@ fail:
     gpu_ctx_destroy(&p->context);
     ra_ctx_destroy(&p->ra_ctx);
     return -1;
+}
+
+static int preinit(struct vo *vo)
+{
+    struct ra_ctx_opts *ctx_opts = mp_get_config_group(vo, vo->global, &ra_ctx_conf);
+    struct ra_ctx_opts options = *ctx_opts;
+    options.want_alpha = mppl_video_opts_want_alpha(vo->global);
+    static struct m_obj_settings android[] = {{.name = "android"}, {0}};
+    bool fel = vo->extra.android_dovi_fel;
+    const char *context = options.context_list ? options.context_list[0].name : NULL;
+    const char *api = options.context_type_list ? options.context_type_list[0].name : NULL;
+    bool explicit_gles = (context && !strcmp(context, "android")) ||
+        ((!context || !strcmp(context, "auto")) && api && !strcmp(api, "opengl"));
+    bool gles = vo->extra.android_dovi_gles || (fel && explicit_gles);
+    bool vulkan = vo->extra.android_dovi_p5 &&
+        ((context && !strcmp(context, "androidvk")) ||
+         (api && !strcmp(api, "vulkan")));
+    if (fel || vulkan || gles) {
+        static struct m_obj_settings androidvk[] = {{.name = "androidvk"}, {0}};
+        options.context_list = gles ? android : androidvk;
+        options.context_type_list = NULL;
+    }
+    int ret = init_renderer(vo, options);
+    if (ret < 0 && !gles && (fel || vulkan) &&
+        !vo->extra.android_dovi_vulkan_probe)
+    {
+        MP_WARN(vo, "Profile %d Vulkan initialization failed, trying OpenGL ES.\n",
+                fel ? 7 : 5);
+        options.context_list = android;
+        ret = init_renderer(vo, options);
+        if (ret == 0)
+            vo->extra.android_dovi_gles = true;
+    }
+    talloc_free(ctx_opts);
+    return ret;
 }
 
 const struct vo_driver video_out_gpu_next = {

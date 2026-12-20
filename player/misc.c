@@ -278,7 +278,16 @@ void error_on_track(struct MPContext *mpctx, struct track *track)
                 return;
         }
     }
-    mp_deselect_track(mpctx, track);
+    if (order == 0 &&
+        (track->type == STREAM_AUDIO ||
+         (track->type == STREAM_VIDEO && track->dec_failed)) &&
+        mpctx->opts->stream_id[order][track->type] == track->user_tid)
+    {
+        // The next decoder policy can reopen a manually selected track.
+        mp_switch_track(mpctx, track->type, NULL, 0);
+    } else {
+        mp_deselect_track(mpctx, track);
+    }
     if (track->type == STREAM_AUDIO)
         MP_INFO(mpctx, "Audio: no audio\n");
     if (track->type == STREAM_VIDEO)

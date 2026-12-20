@@ -122,7 +122,8 @@ def generate(source, contracts, functions):
 
 def generate_preinit(source, output):
     driver = (source / 'video/out/vo_gpu_next.c').read_text(encoding='utf-8')
-    output.write_text(extract_function(driver, 'preinit'), encoding='utf-8')
+    code = extract_function(driver, 'init_renderer') + '\n'
+    output.write_text(code + extract_function(driver, 'preinit'), encoding='utf-8')
 
 
 def main():

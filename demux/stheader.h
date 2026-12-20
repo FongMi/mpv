@@ -142,6 +142,9 @@ struct mp_codec_params {
     // Usually corresponds to AVCodec.long_name
     const char *_Atomic decoder_desc;
 
+    // Platform component name, when reported by the active decoder.
+    const char *_Atomic decoder_component;
+
     // Usually a FourCC, exact meaning depends on codec.
     unsigned int codec_tag;
 
@@ -215,10 +218,11 @@ static inline uint8_t mp_codec_params_source_dv_profile(
         : codec ? codec->dv_profile : 0;
 }
 
-// For HDR10+ conversion, the demuxer consumes the EL without a second decoder.
+// The demuxer consumes the EL for metadata conversion without a second decoder.
 static inline struct sh_stream *sh_stream_decoder_dependent_sibling(struct sh_stream *bl)
 {
-    if (bl && bl->codec && bl->codec->dv_hdr10plus_conversion)
+    if (bl && bl->codec && (bl->codec->dv_hdr10plus_conversion ||
+        (bl->codec->source_dv_profile == 7 && bl->codec->dv_profile == 8)))
         return NULL;
     return sh_stream_dependent_sibling(bl);
 }

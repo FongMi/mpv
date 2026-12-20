@@ -22,8 +22,10 @@
 #include <stdbool.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/version.h>
 #include <libavutil/common.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libavutil/intreadwrite.h>
@@ -35,6 +37,9 @@
 #include "options/options.h"
 #include "osdep/threads.h"
 #include "misc/bstr.h"
+#if HAVE_ANDROID
+#include "misc/jni.h"
+#endif
 #include "common/av_common.h"
 #include "common/codecs.h"
 
@@ -140,6 +145,9 @@ struct vd_lavc_params {
     bool apply_cropping;
     bool check_hw_profile;
     char **avopts;
+    char **mediacodec_names;
+    int mediacodec_mode;
+    bool software_only;
     int dr;
 };
 
@@ -169,6 +177,11 @@ const struct m_sub_options vd_lavc_conf = {
         {"vd-lavc-assume-old-x264", OPT_BOOL(old_x264)},
         {"vd-lavc-check-hw-profile", OPT_BOOL(check_hw_profile)},
         {"vd-lavc-o", OPT_KEYVALUELIST(avopts)},
+        {"vd-mediacodec", OPT_KEYVALUELIST(mediacodec_names)},
+        {"vd-mediacodec-mode", OPT_CHOICE(mediacodec_mode,
+            {"auto", MP_DECODER_MODE_AUTO}, {"hardware", MP_DECODER_MODE_HARDWARE},
+            {"software", MP_DECODER_MODE_SOFTWARE})},
+        {"video-software-only", OPT_BOOL(software_only)},
         {"vd-lavc-dr", OPT_CHOICE(dr,
             {"auto", -1}, {"no", 0}, {"yes", 1})},
         {"vd-apply-cropping", OPT_BOOL(apply_cropping)},
@@ -278,11 +291,20 @@ typedef struct lavc_ctx {
     enum AVDiscard skip_frame;
     bool flushing;
     bool deferred_eof_reset;
+    unsigned int packets_without_output;
     struct lavc_state state;
     const char *decoder;
     bool hwdec_failed;
     bool hwdec_notified;
     bool force_eof;
+    bool hdr10plus_failed;
+    bool hdr10plus_authored_only;
+    bool hdr10plus_can_synthesize;
+    bool dovi_mapping_required;
+    int64_t hdr10plus_recovery_pts;
+    AVBSFContext *hdr10plus_bsf;
+    AVPacket *hdr10plus_packet;
+    const struct demux_packet *hdr10plus_input;
     int wait_for_keyframe;
 
     bool intra_only;
@@ -542,11 +564,34 @@ static void add_all_hwdec_methods(struct hwdec_info **infos, int *num_infos)
     qsort(*infos, *num_infos, sizeof(struct hwdec_info), hwdec_compare);
 }
 
+bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
+                                     const void *opt)
+{
+    return opt == &opts->hwdec_opts->hwdec_api ||
+           opt == &opts->vd_lavc_params->mediacodec_names ||
+           opt == &opts->vd_lavc_params->mediacodec_mode ||
+           (HAVE_ANDROID && opt == &opts->vd_lavc_params->software_only);
+}
+
+bool vd_lavc_mediacodec_software_requested(const struct MPOpts *opts)
+{
+    return opts->vd_lavc_params->mediacodec_mode == MP_DECODER_MODE_SOFTWARE;
+}
+
+bool vd_lavc_default_mediacodec_requested(const struct MPOpts *opts,
+                                         const char *codec)
+{
+    const struct vd_lavc_params *params = opts->vd_lavc_params;
+    return params->mediacodec_mode == MP_DECODER_MODE_AUTO &&
+           !mp_get_mediacodec_name(params->mediacodec_names, codec) &&
+           !(params->avopts && params->avopts[0]);
+}
+
 bool vd_lavc_hwdec_api_preferred(const struct MPOpts *opts, const char *api,
                                  const char *codec)
 {
-    if (!api || !hwdec_codec_allowed_by_options(
-                    opts->hwdec_opts->hwdec_codecs, codec))
+    if (!api || opts->vd_lavc_params->software_only ||
+        !hwdec_codec_allowed_by_options(opts->hwdec_opts->hwdec_codecs, codec))
         return false;
 
     struct hwdec_info *hwdecs = NULL;
@@ -663,6 +708,37 @@ static bool update_hwdec_options(vd_ffmpeg_ctx *ctx)
     return fallback_changed && !other_changed;
 }
 
+static const char *get_mediacodec_name(vd_ffmpeg_ctx *ctx)
+{
+    if (ctx->force_swdec || ctx->opts->software_only ||
+        ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ||
+        ctx->opts->mediacodec_mode != MP_DECODER_MODE_AUTO)
+        return NULL;
+    return mp_get_mediacodec_name(ctx->opts->mediacodec_names, ctx->codec->codec);
+}
+
+static const char *get_mediacodec_mode(vd_ffmpeg_ctx *ctx)
+{
+    return ctx->force_swdec || ctx->opts->software_only ? NULL :
+           mp_get_mediacodec_mode(ctx->opts->mediacodec_mode);
+}
+
+static bool requires_av1_dovi_mapping(const AVCodecParameters *par)
+{
+    if (!HAVE_ANDROID || !par || par->codec_id != AV_CODEC_ID_AV1)
+        return false;
+
+    const AVPacketSideData *sd = av_packet_side_data_get(
+        par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+    if (!sd || sd->size < sizeof(AVDOVIDecoderConfigurationRecord))
+        return false;
+
+    const AVDOVIDecoderConfigurationRecord *dovi = (const void *)sd->data;
+    int compat = dovi->dv_bl_signal_compatibility_id;
+    return dovi->dv_profile == 10 &&
+           (!dovi->bl_present_flag || (compat != 1 && compat != 2 && compat != 4));
+}
+
 // Select if and which hwdec to use. Also makes sure to get the decode device.
 static void select_and_set_hwdec(struct mp_filter *vd)
 {
@@ -672,12 +748,21 @@ static void select_and_set_hwdec(struct mp_filter *vd)
         ctx->vo && (ctx->vo->driver->caps & VO_CAP_MEDIACODEC_DIRECT);
 
     update_hwdec_options(ctx);
+    m_config_cache_update(ctx->opts_cache);
+    const char *mediacodec_name = get_mediacodec_name(ctx);
+    const char *mediacodec_mode = get_mediacodec_mode(ctx);
+    bool require_mediacodec = mediacodec_name || mediacodec_mode;
 
     struct hwdec_info *hwdecs = NULL;
     int num_hwdecs = 0;
-    add_all_hwdec_methods(&hwdecs, &num_hwdecs);
-
-    char **hwdec_api = ctx->hwdec_opts->hwdec_api;
+    // The safe autoprobe list excludes non-copying MediaCodec.
+    char *mediacodec_apis[] = {"auto-unsafe", NULL};
+    char **hwdec_api = require_mediacodec ? mediacodec_apis :
+                                      ctx->hwdec_opts->hwdec_api;
+    if (ctx->force_swdec || ctx->opts->software_only)
+        hwdec_api = NULL;
+    if (hwdec_api)
+        add_all_hwdec_methods(&hwdecs, &num_hwdecs);
     for (int i = 0; hwdec_api && hwdec_api[i]; i++) {
         bstr opt = bstr0(hwdec_api[i]);
         struct hwdec_request request = parse_hwdec_request(opt);
@@ -685,12 +770,9 @@ static void select_and_set_hwdec(struct mp_filter *vd)
         if (!request.enabled) {
             MP_VERBOSE(vd, "No hardware decoding requested.\n");
             break;
-        } else if (!hwdec_codec_allowed(vd, codec)) {
+        } else if (!require_mediacodec && !hwdec_codec_allowed(vd, codec)) {
             MP_VERBOSE(vd, "Not trying to use hardware decoding: codec %s is not "
                     "on whitelist.\n", codec);
-            break;
-        } else if (ctx->force_swdec) {
-            MP_VERBOSE(vd, "Not trying to use hardware decoding: disallowed\n");
             break;
         } else {
             bool hwdec_name_supported = false;
@@ -733,6 +815,10 @@ static void select_and_set_hwdec(struct mp_filter *vd)
 
                 const char *hw_codec = mp_codec_from_av_codec_id(hwdec->codec->id);
                 if (!hw_codec || strcmp(hw_codec, codec) != 0)
+                    continue;
+
+                if (require_mediacodec &&
+                    !mp_decoder_supports_mediacodec_name(hwdec->codec->name))
                     continue;
 
                 if (request.safe && !(hwdec->flags & HWDEC_FLAG_WHITELIST))
@@ -815,14 +901,22 @@ static void select_and_set_hwdec(struct mp_filter *vd)
     } else {
         // If software fallback is disabled and we get here, all hwdec must
         // have failed. Tell the ctx to always force an eof.
-        if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
-            MP_ERR(vd, "Profile 7 FEL %s requires a Vulkan MediaCodec surface.\n",
+        if (mediacodec_name) {
+            MP_ERR(vd, "Could not open MediaCodec video decoder %s.\n",
+                   mediacodec_name);
+            ctx->force_eof = true;
+        } else if (mediacodec_mode) {
+            MP_ERR(vd, "Could not open a %s MediaCodec video decoder.\n", mediacodec_mode);
+            ctx->force_eof = true;
+        } else if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
+            MP_ERR(vd, "Profile 7 FEL %s requires a GPU MediaCodec surface.\n",
                    ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL");
             ctx->force_eof = true;
         } else if (direct_mediacodec) {
             MP_WARN(ctx, "Direct MediaCodec output requires hardware decoding.\n");
             ctx->force_eof = true;
-        } else if (ctx->hwdec_opts->software_fallback == INT_MAX) {
+        } else if (!ctx->force_swdec && !ctx->opts->software_only &&
+                   ctx->hwdec_opts->software_fallback == INT_MAX) {
             MP_WARN(ctx, "Software decoding fallback is disabled.\n");
             ctx->force_eof = true;
         } else {
@@ -906,15 +1000,56 @@ static void reinit(struct mp_filter *vd)
     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
 }
 
+static int init_hdr10plus_bsf(vd_ffmpeg_ctx *ctx, bool authored_only)
+{
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("dovi_rpu");
+    if (!filter)
+        return AVERROR_BSF_NOT_FOUND;
+    AVBSFContext *bsf = NULL;
+    int ret = av_bsf_alloc(filter, &bsf);
+    if (ret >= 0)
+        ret = avcodec_parameters_copy(bsf->par_in, ctx->codec->lav_codecpar);
+    if (ret >= 0)
+        ret = av_opt_set(bsf->priv_data, "convert", "hdr10plus", 0);
+    if (ret >= 0)
+        ret = av_opt_set(bsf->priv_data, "hdr10plus_mode",
+                         authored_only ? "authored" : "recoverable", 0);
+    if (ret >= 0 && !authored_only && ctx->hdr10plus_recovery_pts != AV_NOPTS_VALUE)
+        ret = av_opt_set_int(bsf->priv_data, "hdr10plus_recovery_pts",
+                             ctx->hdr10plus_recovery_pts, 0);
+    if (ret >= 0) {
+        bsf->time_base_in = ctx->codec_timebase;
+        ret = av_bsf_init(bsf);
+    }
+    if (ret < 0) {
+        av_bsf_free(&bsf);
+        return ret;
+    }
+    ctx->hdr10plus_bsf = bsf;
+    ctx->hdr10plus_packet = av_packet_alloc();
+    if (!ctx->hdr10plus_packet) {
+        av_bsf_free(&ctx->hdr10plus_bsf);
+        return AVERROR(ENOMEM);
+    }
+    ctx->hdr10plus_can_synthesize = !authored_only;
+    return 0;
+}
+
+static bool video_decoder_allowed(const AVCodec *codec, bool software_only)
+{
+    return codec &&
+           (!software_only ||
+            !(codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)));
+}
+
 static void init_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
     struct vd_lavc_params *lavc_param = ctx->opts;
     struct mp_codec_params *c = ctx->codec;
 
-    m_config_cache_update(ctx->opts_cache);
-
     mp_assert(!ctx->avctx);
+    ctx->packets_without_output = 0;
 
     const AVCodec *lavc_codec = NULL;
 
@@ -923,11 +1058,13 @@ static void init_avctx(struct mp_filter *vd)
     } else {
         lavc_codec = avcodec_find_decoder_by_name(ctx->decoder);
     }
-    if (!lavc_codec)
+    if (!video_decoder_allowed(lavc_codec, lavc_param->software_only))
         return;
 
     const AVCodecDescriptor *desc = avcodec_descriptor_get(lavc_codec->id);
     ctx->intra_only = desc && (desc->props & AV_CODEC_PROP_INTRA_ONLY);
+    ctx->dovi_mapping_required = (HAVE_ANDROID && c->dv_profile == 5) ||
+                                 requires_av1_dovi_mapping(c->lav_codecpar);
 
     ctx->codec_timebase = mp_get_codec_timebase(ctx->codec);
 
@@ -1044,8 +1181,58 @@ static void init_avctx(struct mp_filter *vd)
 
     bool native_dovi_sink = ctx->vo && ctx->vo->extra.native_dovi_sink;
     bool gpu_dovi_mapping = supports_gpu_dovi_mapping(ctx);
+    if (HAVE_ANDROID && c->dv_profile == 5 && ctx->use_hwdec &&
+        !native_dovi_sink && !gpu_dovi_mapping)
+    {
+        MP_WARN(vd, "Profile 5 requires raw YUV GPU sampling; skipping %s.\n",
+                ctx->hwdec.name);
+        goto error;
+    }
     set_decoder_avopts(vd->log, avctx, lavc_param->avopts,
                        native_dovi_sink, gpu_dovi_mapping);
+    const char *mediacodec_name = get_mediacodec_name(ctx);
+    bool hdr10plus_synthesis = c->dv_hdr10plus_conversion &&
+                              !ctx->hdr10plus_authored_only;
+#if HAVE_ANDROID
+    if (c->dv_hdr10plus_conversion) {
+        char *name = NULL;
+        if (ctx->use_hwdec && !ctx->hwdec.copying && ctx->vo &&
+            (ctx->vo->driver->caps & VO_CAP_MEDIACODEC_DIRECT) &&
+            !strcmp(ctx->hwdec.method_name, "mediacodec"))
+        {
+            const AVCodecParameters *par = c->lav_codecpar;
+            int width = par->width > 0 ? par->width : c->disp_w;
+            int height = par->height > 0 ? par->height : c->disp_h;
+            bool av1 = par->codec_id == AV_CODEC_ID_AV1;
+            int hdr10plus_format = av1 ? MP_ANDROID_AV1_HDR10PLUS : MP_ANDROID_HEVC_HDR10PLUS;
+            mp_jni_dovi_decoder_support(vd->log, width, height, c->fps,
+                                        hdr10plus_format, &name);
+            if (name && !mediacodec_name) {
+                int ret = av_opt_set(avctx, "codec_name", name, AV_OPT_SEARCH_CHILDREN);
+                if (ret >= 0)
+                    ret = av_opt_set_int(avctx, av1 ? "av1_hdr10plus" : "hevc_hdr10plus",
+                                         1, AV_OPT_SEARCH_CHILDREN);
+                talloc_free(name);
+                if (ret < 0)
+                    goto error;
+            } else {
+                talloc_free(name);
+                hdr10plus_synthesis = false;
+            }
+        } else {
+            hdr10plus_synthesis = false;
+        }
+    }
+#endif
+    if (mediacodec_name &&
+        av_opt_set(avctx, "codec_name", mediacodec_name, AV_OPT_SEARCH_CHILDREN) < 0)
+        goto error;
+    const char *mediacodec_mode = get_mediacodec_mode(ctx);
+    if (mediacodec_mode &&
+        av_opt_set(avctx, "codec_mode", mediacodec_mode, AV_OPT_SEARCH_CHILDREN) < 0) {
+        MP_ERR(vd, "FFmpeg lacks MediaCodec decoder class selection.\n");
+        goto error;
+    }
     if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
         const char *layer = ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "el" : "bl";
         if (av_opt_set(avctx, "dovi_fel_layer", layer, AV_OPT_SEARCH_CHILDREN) < 0) {
@@ -1058,7 +1245,13 @@ static void init_avctx(struct mp_filter *vd)
     // Do this after the above avopt handling in case it changes values
     ctx->skip_frame = avctx->skip_frame;
 
-    if (mp_set_avctx_codec_headers(avctx, c) < 0) {
+    if (c->dv_hdr10plus_conversion) {
+        int ret = init_hdr10plus_bsf(ctx, !hdr10plus_synthesis);
+        if (ret < 0 || avcodec_parameters_to_context(avctx, ctx->hdr10plus_bsf->par_out) < 0) {
+            MP_ERR(vd, "Could not configure the Dolby Vision base layer decoder.\n");
+            goto error;
+        }
+    } else if (mp_set_avctx_codec_headers(avctx, c) < 0) {
         MP_ERR(vd, "Could not set codec parameters.\n");
         goto error;
     }
@@ -1074,6 +1267,7 @@ static void init_avctx(struct mp_filter *vd)
     /* open it */
     if (avcodec_open2(avctx, lavc_codec, NULL) < 0)
         goto error;
+    mp_codec_component_from_av(avctx, c);
 
     // Sometimes, the first packet contains information required for correct
     // decoding of the rest of the stream. The only currently known case is the
@@ -1100,7 +1294,13 @@ static void reset_avctx(struct mp_filter *vd)
 
     if (ctx->avctx && avcodec_is_open(ctx->avctx))
         avcodec_flush_buffers(ctx->avctx);
+    if (ctx->hdr10plus_bsf) {
+        av_bsf_flush(ctx->hdr10plus_bsf);
+        av_packet_unref(ctx->hdr10plus_packet);
+        ctx->hdr10plus_input = NULL;
+    }
     ctx->flushing = false;
+    ctx->packets_without_output = 0;
     ctx->deferred_eof_reset = false;
     ctx->hwdec_request_reinit = false;
     // Wait for the first keyframe after reset to ensure the decoder state is
@@ -1134,6 +1334,7 @@ static void flush_all(struct mp_filter *vd)
 static void uninit_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
+    ctx->codec->decoder_component = NULL;
 
     // Release retained frames before closing. avcodec_free_context() closes the
     // decoder, so flushing it first is redundant and can touch a dead Surface.
@@ -1143,6 +1344,9 @@ static void uninit_avctx(struct mp_filter *vd)
     av_buffer_unref(&ctx->cached_hw_frames_ctx);
 
     avcodec_free_context(&ctx->avctx);
+    ctx->hdr10plus_input = NULL;
+    av_packet_free(&ctx->hdr10plus_packet);
+    av_bsf_free(&ctx->hdr10plus_bsf);
 
     av_buffer_unref(&ctx->hwdec_dev);
 
@@ -1422,6 +1626,48 @@ static void handle_err(struct mp_filter *vd)
     }
 }
 
+static int send_hdr10plus_packet(struct mp_filter *vd, AVPacket *input,
+                                struct demux_packet *pkt)
+{
+    vd_ffmpeg_ctx *ctx = vd->priv;
+    AVPacket *converted = ctx->hdr10plus_packet;
+    int ret;
+
+    // On EAGAIN the decoder has not consumed this access unit. The BSF
+    // already consumed its RPU, so retry the converted packet itself.
+    if (ctx->hdr10plus_input != pkt) {
+        av_packet_unref(converted);
+        ctx->hdr10plus_input = NULL;
+        ret = av_packet_ref(converted, input);
+        if (ret >= 0)
+            ret = av_bsf_send_packet(ctx->hdr10plus_bsf, converted);
+        if (ret >= 0)
+            ret = av_bsf_receive_packet(ctx->hdr10plus_bsf, converted);
+        if (ret < 0) {
+            av_packet_unref(converted);
+            if (ret == AVERROR(EAGAIN))
+                return 0;
+            MP_WARN(vd, "Dolby Vision base layer conversion failed at %.3f: %s\n",
+                    pkt->pts, av_err2str(ret));
+            if (ret == AVERROR(ENODATA)) {
+                ctx->hdr10plus_recovery_pts = input->pts != AV_NOPTS_VALUE ?
+                                             input->pts : input->dts;
+                ctx->hdr10plus_failed = ctx->hdr10plus_recovery_pts != AV_NOPTS_VALUE;
+            }
+            ctx->force_eof = !ctx->hdr10plus_failed;
+            return AVERROR_EOF;
+        }
+        ctx->hdr10plus_input = pkt;
+    }
+
+    ret = avcodec_send_packet(ctx->avctx, converted);
+    if (ret != AVERROR(EAGAIN)) {
+        av_packet_unref(converted);
+        ctx->hdr10plus_input = NULL;
+    }
+    return ret;
+}
+
 static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
@@ -1456,9 +1702,15 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
 
     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
 
-    int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+    AVPacket *input = pkt ? ctx->avpkt : NULL;
+    int ret = input && ctx->hdr10plus_bsf
+        ? send_hdr10plus_packet(vd, input, pkt)
+        : avcodec_send_packet(avctx, input);
     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return ret;
+
+    if (!ret)
+        ctx->packets_without_output = input ? ctx->packets_without_output + 1 : 0;
 
     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
         ctx->hwdec_opts->software_fallback <= 32)
@@ -1490,7 +1742,7 @@ static int decode_frame(struct mp_filter *vd)
     vd_ffmpeg_ctx *ctx = vd->priv;
     AVCodecContext *avctx = ctx->avctx;
 
-    if (!avctx || ctx->force_eof || ctx->deferred_eof_reset)
+    if (!avctx || ctx->force_eof || ctx->hdr10plus_failed || ctx->deferred_eof_reset)
         return AVERROR_EOF;
 
     prepare_decoding(vd);
@@ -1522,6 +1774,7 @@ static int decode_frame(struct mp_filter *vd)
         return ret;
     }
 
+    ctx->packets_without_output = 0;
     mp_codec_info_from_av(avctx, ctx->codec);
 
     // If something was decoded successfully, it must return a frame with valid
@@ -1533,6 +1786,7 @@ static int decode_frame(struct mp_filter *vd)
         av_frame_unref(ctx->pic);
         return ret;
     }
+    mpi->params.dovi_mapping_required = ctx->dovi_mapping_required;
 
     if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
         if (mpi->imgfmt != IMGFMT_MEDIACODEC || ctx->pic->pts == AV_NOPTS_VALUE ||
@@ -1659,6 +1913,26 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
         *(bool *)arg = ctx->force_eof;
         return CONTROL_TRUE;
     }
+    case VDCTRL_GET_MEDIACODEC_PENDING:
+        if (!ctx->avctx || !ctx->use_hwdec || ctx->hwdec.copying ||
+            ctx->hwdec.pix_fmt != AV_PIX_FMT_MEDIACODEC || ctx->force_eof ||
+            ctx->deferred_eof_reset)
+            return CONTROL_FALSE;
+        *(unsigned int *)arg = ctx->packets_without_output;
+        return CONTROL_OK;
+    case VDCTRL_GET_HDR10PLUS_STATE:
+        if (!ctx->hdr10plus_bsf)
+            return CONTROL_FALSE;
+        *(enum vd_hdr10plus_state *)arg = ctx->hdr10plus_failed ? VD_HDR10PLUS_FAILED :
+            ctx->hdr10plus_can_synthesize ? VD_HDR10PLUS_SYNTHESIZING : VD_HDR10PLUS_AUTHORED;
+        return CONTROL_OK;
+    case VDCTRL_FALLBACK_HDR10PLUS:
+        if (!ctx->hdr10plus_failed)
+            return CONTROL_FALSE;
+        ctx->hdr10plus_failed = false;
+        reinit(vd);
+        ctx->hdr10plus_recovery_pts = AV_NOPTS_VALUE;
+        return ctx->avctx ? CONTROL_OK : CONTROL_ERROR;
     case VDCTRL_GET_BFRAMES: {
         AVCodecContext *avctx = ctx->avctx;
         if (!avctx)
@@ -1705,7 +1979,13 @@ static void vd_lavc_reset(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
 
-    flush_all(vd);
+    // Recreate the decoder on a seek so HDR10+ SEI from the old position
+    // cannot affect the new one. If synthesis failed, the player will select
+    // the authored-only mode before resuming the decoder.
+    if (ctx->hdr10plus_bsf && !ctx->hdr10plus_failed)
+        reinit(vd);
+    else
+        flush_all(vd);
 
     ctx->state = (struct lavc_state){0};
     ctx->framedrop_flags = 0;
@@ -1728,9 +2008,9 @@ static const struct mp_filter_info vd_lavc_filter = {
     .destroy = vd_lavc_destroy,
 };
 
-static struct mp_decoder *create(struct mp_filter *parent,
-                                 struct mp_codec_params *codec,
-                                 const char *decoder)
+struct mp_decoder *vd_lavc_create(struct mp_filter *parent,
+                                 struct mp_codec_params *codec, const char *decoder,
+                                  bool hdr10plus_authored_only)
 {
     struct mp_stream_info *info = mp_filter_find_stream_info(parent);
     const AVCodec *lavc_codec = avcodec_find_decoder_by_name(decoder);
@@ -1756,6 +2036,8 @@ static struct mp_decoder *create(struct mp_filter *parent,
     ctx->hwdec_opts_cache = m_config_cache_alloc(ctx, vd->global, &hwdec_conf);
     ctx->hwdec_opts = ctx->hwdec_opts_cache->opts;
     ctx->codec = codec;
+    ctx->hdr10plus_authored_only = hdr10plus_authored_only;
+    ctx->hdr10plus_recovery_pts = AV_NOPTS_VALUE;
     ctx->decoder = talloc_strdup(ctx, decoder);
     ctx->hwdec_swpool = mp_image_pool_new(ctx);
     ctx->dr_pool = mp_image_pool_new(ctx);
@@ -1791,6 +2073,5 @@ static void add_decoders(struct mp_decoder_list *list)
 }
 
 const struct mp_decoder_fns vd_lavc = {
-    .create = create,
     .add_decoders = add_decoders,
 };
