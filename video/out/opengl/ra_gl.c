@@ -1,5 +1,6 @@
 #include <libavutil/intreadwrite.h>
 
+#include "osdep/timer.h"
 #include "formats.h"
 #include "utils.h"
 #include "ra_gl.h"
@@ -1116,17 +1117,16 @@ struct gl_timer {
     int idx;
     uint64_t result;
     bool active;
+    int64_t start_ns;
 };
 
 static ra_timer *gl_timer_create(struct ra *ra)
 {
     GL *gl = ra_gl_get(ra);
 
-    if (!gl->GenQueries)
-        return NULL;
-
     struct gl_timer *timer = talloc_zero(NULL, struct gl_timer);
-    gl->GenQueries(GL_QUERY_OBJECT_NUM, timer->query);
+    if (timer && gl->GenQueries)
+        gl->GenQueries(GL_QUERY_OBJECT_NUM, timer->query);
 
     return (ra_timer *)timer;
 }
@@ -1139,7 +1139,8 @@ static void gl_timer_destroy(struct ra *ra, ra_timer *ratimer)
     GL *gl = ra_gl_get(ra);
     struct gl_timer *timer = ratimer;
 
-    gl->DeleteQueries(GL_QUERY_OBJECT_NUM, timer->query);
+    if (timer->query[0])
+        gl->DeleteQueries(GL_QUERY_OBJECT_NUM, timer->query);
     talloc_free(timer);
 }
 
@@ -1148,6 +1149,13 @@ static void gl_timer_start(struct ra *ra, ra_timer *ratimer)
     struct ra_gl *p = ra->priv;
     GL *gl = p->gl;
     struct gl_timer *timer = ratimer;
+
+    // Without timer queries, measure time spent submitting work on the CPU.
+    if (!timer->query[0]) {
+        timer->start_ns = mp_time_ns();
+        timer->active = true;
+        return;
+    }
 
     // GL_TIME_ELAPSED queries are not re-entrant, so just do nothing instead
     // of crashing. Work-around for shitty GL limitations
@@ -1175,6 +1183,11 @@ static uint64_t gl_timer_stop(struct ra *ra, ra_timer *ratimer)
 
     if (!timer->active)
         return 0;
+
+    if (!timer->query[0]) {
+        timer->active = false;
+        return mp_time_ns() - timer->start_ns;
+    }
 
     gl->EndQuery(GL_TIME_ELAPSED);
     p->timer_active = timer->active = false;
