@@ -4059,6 +4059,7 @@ Property list
 ``vo-passes``
     Contains introspection about the VO's active render passes and their
     execution times. Not implemented by all VOs.
+    OpenGL falls back to CPU submission time when timer queries are unavailable.
 
     This is further subdivided into two frame types, ``vo-passes/fresh`` for
     fresh frames (which have to be uploaded, scaled, etc.) and
