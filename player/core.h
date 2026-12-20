@@ -113,6 +113,7 @@ struct track {
 
     // Decoder initialization failed.
     bool dec_failed;
+    bool android_direct_output_failed;
 
     // The type specific ID, also called aid (audio), sid (subs), vid (video).
     // For UI purposes only; this ID doesn't have anything to do with any
@@ -743,6 +744,7 @@ bool wants_android_dolby_vision_direct_output(struct MPContext *mpctx,
                                               struct track *track);
 bool is_android_video_output_waiting_for_surface(struct MPContext *mpctx);
 bool wants_android_direct_output(struct MPContext *mpctx, struct track *track);
+bool prefers_android_direct_output(struct MPContext *mpctx, struct track *track);
 bool should_use_android_direct_output(struct MPContext *mpctx,
                                      struct track *track);
 bool should_use_android_dolby_vision_direct_output(struct MPContext *mpctx,

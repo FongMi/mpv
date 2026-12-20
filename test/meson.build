@@ -185,7 +185,8 @@ test('hwdec-policy', hwdec_policy)
 android_surface_frame_header = custom_target('android-surface-frame-functions',
     input: files('../video/out/android_common.c', '../video/out/vo.h',
                  '../player/command.c', '../player/command.h', '../video/out/vo.c',
-                 '../sub/osd.c',
+                 '../sub/osd.c', '../common/common.c', '../video/mp_image.c',
+                 '../video/out/aspect.c',
                  '../video/out/vo_gpu_next.c', '../video/out/gpu_next/video.c',
                  '../video/out/vo_gpu.c', '../video/out/vo_mediacodec_embed.c',
                  '../video/out/opengl/context_android.c'),
@@ -193,7 +194,7 @@ android_surface_frame_header = custom_target('android-surface-frame-functions',
     output: 'android_surface_frame_functions.h',
     command: [python, files('android_surface_frame.py'), '--generate', '@OUTPUT@'])
 android_surface_frame = executable('android-surface-frame',
-    ['android_surface_frame.c', android_surface_frame_header])
+    ['android_surface_frame.c', android_surface_frame_header], dependencies: libm)
 test('android-surface-frame', android_surface_frame)
 
 android_video_output_header = custom_target('android-video-output-functions',

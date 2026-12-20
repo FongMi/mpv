@@ -7461,7 +7461,11 @@ them.
     Needs to be set by the embedding application if the dimensions change during
     runtime (i.e. if the device is rotated), via the surfaceChanged callback.
 
-    Android with ``--gpu-context=android`` only.
+    With ``--vo=mediacodec_embed``, set this to the full viewport to obtain
+    ``android-video-rect``. Keep the viewport size independent of the video
+    Surface's placement.
+
+    Android only.
 
 ``--android-vulkan-aimagereader-backend=<auto|direct|compute|fragment>``
     Select how Android MediaCodec ``AHardwareBuffer`` frames are imported for
@@ -7509,6 +7513,12 @@ them.
     and is incompatible with FEL. Android 10 or newer is required to verify
     hardware-accelerated decoder selection. MEL frames have no residual to
     reconstruct.
+
+``--android-prefer-direct-video-output=<yes|no>``
+    Prefer ``mediacodec_embed`` for Android video that can be decoded directly
+    to the embedding Surface. This requires a separate OSD Surface. If direct
+    output is unavailable, use the configured video output. Dolby Vision
+    continues to follow ``--android-dolby-vision-output``. Default: ``no``.
 
 ``--android-dolby-vision-output=<configured|direct>``
     Select how Dolby Vision video tracks are sent to an Android rendering

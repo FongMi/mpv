@@ -3212,6 +3212,15 @@ static int mp_property_android_gpu_output_switch(void *ctx,
     return m_property_bool_ro(action, arg, true);
 }
 
+static int mp_property_android_direct_output_failed(void *ctx,
+                                                    struct m_property *prop,
+                                                    int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    return m_property_bool_ro(action, arg, track && track->android_direct_output_failed);
+}
+
 static int mp_property_android_surface_frame(void *ctx, struct m_property *prop,
                                              int action, void *arg)
 {
@@ -3228,6 +3237,24 @@ static int mp_property_android_surface_frame(void *ctx, struct m_property *prop,
     *(char **)arg = talloc_asprintf(NULL, "%"PRId64":%d:%d",
                                    frame.token, frame.width, frame.height);
     return M_PROPERTY_OK;
+}
+
+static int mp_property_android_video_rect(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    if (action != M_PROPERTY_GET)
+        return m_property_strdup_ro(action, arg, "");
+
+    MPContext *mpctx = ctx;
+    struct vo_android_video_rect rect;
+    if (!mpctx->video_out ||
+        !vo_get_android_video_rect(mpctx->video_out, mpctx->opts->vo, &rect))
+        return M_PROPERTY_UNAVAILABLE;
+
+    char buf[72];
+    snprintf(buf, sizeof(buf), "%d:%d:%d:%d:%d:%d", rect.width, rect.height,
+             rect.rect.x0, rect.rect.y0, rect.rect.x1, rect.rect.y1);
+    return m_property_strdup_ro(action, arg, buf);
 }
 #endif
 
@@ -5232,7 +5259,9 @@ static const struct m_property mp_properties_base[] = {
         mp_property_android_video_surface_transform},
 #if HAVE_ANDROID
     {"android-video-surface-frame", mp_property_android_surface_frame},
+    {"android-video-rect", mp_property_android_video_rect},
     {"android-gpu-output-switch-supported", mp_property_android_gpu_output_switch},
+    {"android-direct-video-output-failed", mp_property_android_direct_output_failed},
 #endif
     {"vo-passes", mp_property_vo_passes},
     {"motion-interpolation-info", mp_property_motion_info},
@@ -5397,6 +5426,7 @@ static const char *const *const mp_event_property_change[] = {
       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
       "window-id", "track-list", "current-tracks", "current-window-scale",
       "android-video-surface-transform-active", "android-video-surface-frame",
+      "android-video-rect",
       "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
       "dolby-vision-fel-fallback-reason"),
     E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
@@ -5419,7 +5449,7 @@ static const char *const *const mp_event_property_change[] = {
     E(MP_EVENT_OSD_RESIZE, "osd-width", "osd-height", "osd-par", "osd-dimensions"),
     E(MP_EVENT_WIN_STATE, "display-names", "display-fps", "display-width",
       "display-height", "android-video-surface-transform-active",
-      "android-video-surface-frame"),
+      "android-video-surface-frame", "android-video-rect"),
     E(MP_EVENT_WIN_STATE2, "display-hidpi-scale"),
     E(MP_EVENT_FOCUS, "focused"),
     E(MP_EVENT_AMBIENT_LIGHTING_CHANGED, "ambient-light"),
@@ -8160,6 +8190,97 @@ done:
     }
 }
 
+static void cmd_android_set_direct_video_output(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    bool enabled = cmd->args[0].v.b;
+    bool restoring = cmd->args[1].v.b;
+    cmd->success = false;
+    handle_option_callbacks(mpctx);
+
+    struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+    struct mp_vo_opts *opts = mpctx->opts->vo;
+    bool can_switch = !mpctx->stop_play && mpctx->playback_initialized &&
+                      mpctx->vo_chain && track && !track->attached_picture &&
+                      !track->is_external && mpctx->vo_chain->track == track &&
+                      mpctx->video_out && opts->WinID != 0 && opts->WinID != -1;
+    if (!can_switch && !restoring)
+        return;
+
+    bool previous = opts->android_prefer_direct_video_output;
+    if (enabled == previous) {
+        cmd->success = true;
+        return;
+    }
+
+    bool failed = track && track->android_direct_output_failed;
+    if (can_switch && enabled)
+        track->android_direct_output_failed = false;
+    bool *preference = &opts->android_prefer_direct_video_output;
+    *preference = enabled;
+    if (can_switch && enabled && prefers_android_direct_output(mpctx, track) &&
+        (opts->android_osd_wid == 0 || opts->android_osd_wid == -1))
+    {
+        if (!restoring) {
+            *preference = previous;
+            track->android_direct_output_failed = failed;
+            return;
+        }
+        can_switch = false;
+    }
+    // Rollback must restore the policy even while its Surfaces are detached.
+    if (!can_switch || !android_video_output_changed(mpctx, track)) {
+        m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        cmd->success = true;
+        return;
+    }
+
+    double pts = get_current_time(mpctx);
+    if (!mpctx->demuxer || !mpctx->demuxer->seekable || pts == MP_NOPTS_VALUE) {
+        if (restoring) {
+            m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+            cmd->success = true;
+        } else {
+            *preference = previous;
+            track->android_direct_output_failed = failed;
+        }
+        return;
+    }
+
+    bool direct = should_use_android_direct_output(mpctx, track);
+    int64_t wid = vo_get_video_frame_wid(mpctx->video_out);
+    uninit_video_out(mpctx);
+    m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+    // The two outputs negotiate different decoder formats after the seek.
+    cmd->success = try_reinit_video_chain(mpctx, track, wid) &&
+                   direct == is_android_direct_output_active(mpctx);
+    if (!cmd->success) {
+        uninit_video_out(mpctx);
+        *preference = previous;
+        track->android_direct_output_failed = failed;
+        m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        bool recovered = try_reinit_video_chain(mpctx, track, wid);
+        if (restoring) {
+            *preference = enabled;
+            if (enabled && direct)
+                track->android_direct_output_failed = true;
+            m_config_notify_change_opt_ptr(mpctx->mconfig, preference);
+        }
+        if (!recovered) {
+            MP_ERR(mpctx, "Failed to restore the previous Android video output.\n");
+            mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+            error_on_track(mpctx, track);
+            handle_force_window(mpctx, true);
+        }
+    }
+    if (mpctx->vo_chain && !mpctx->seek.type) {
+        queue_seek(mpctx, MPSEEK_ABSOLUTE, pts, MPSEEK_EXACT, 0);
+        execute_queued_seek(mpctx);
+    }
+    mp_wakeup_core(mpctx);
+}
+
 static void cmd_android_surface_frame(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -8888,6 +9009,8 @@ const struct mp_cmd_def mp_cmds[] = {
     { "android-video-geometry-clear", cmd_android_video_geometry_clear },
     { "android-set-gpu-output", cmd_android_set_gpu_output,
         { {"gpu-next", OPT_BOOL(v.b)}, {"vulkan", OPT_BOOL(v.b)} } },
+    { "android-set-direct-video-output", cmd_android_set_direct_video_output,
+        { {"enabled", OPT_BOOL(v.b)}, {"restore", OPT_BOOL(v.b), OPTDEF_INT(0)} } },
     { "android-surface-frame", cmd_android_surface_frame,
         { {"token", OPT_INT64(v.i64)}, {"width", OPT_INT(v.i)},
           {"height", OPT_INT(v.i)} } },
@@ -9172,11 +9295,15 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         opt_ptr == &opts->vo->android_osd_wid;
     bool update_dovi_output =
         opt_ptr == &opts->vo->android_dolby_vision_output;
+    bool update_prefer_direct =
+        opt_ptr == &opts->vo->android_prefer_direct_video_output;
     if (update_window || update_android_osd || update_dovi_output ||
         hwdec_changed)
         mpctx->android_dolby_vision_direct_failed_track = NULL;
 
     struct track *video_track = mpctx->current_track[0][STREAM_VIDEO];
+    if (video_track && hwdec_changed)
+        video_track->android_direct_output_failed = false;
     // A late Surface update must not revive a canceled pending track.
     if (video_track && !mpctx->vo_chain && mpctx->stop_play) {
         mp_wakeup_core(mpctx);
@@ -9184,9 +9311,7 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
     }
     bool should_use_direct =
         should_use_android_direct_output(mpctx, video_track);
-    bool wants_direct =
-        should_use_direct ||
-        wants_android_direct_output(mpctx, video_track);
+    bool wants_direct = wants_android_direct_output(mpctx, video_track);
     bool direct_active =
         is_android_direct_output_active(mpctx);
     bool video_surface_ready =
@@ -9198,8 +9323,8 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
 
     bool restore_video =
         video_track &&
-        (update_window || update_dovi_output || hwdec_changed ||
-         (update_android_osd && wants_direct));
+        (update_window || update_dovi_output || update_prefer_direct ||
+         hwdec_changed || (update_android_osd && (wants_direct || should_use_direct)));
 
     // The VO can outlive a failed decoder. Restore its selected track when
     // applying a new decoding or output policy, once its Surfaces are ready.
@@ -9234,7 +9359,8 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
 
     bool update_vo_in_place =
         update_window || update_android_osd;
-    bool update_direct_policy = update_dovi_output || hwdec_changed;
+    bool update_direct_policy = update_dovi_output || update_prefer_direct ||
+                                hwdec_changed;
     // A live direct VO can keep drawing without OSD, but its replacement
     // needs the OSD Surface during preinit.
     bool reselect_direct_output =
@@ -9248,7 +9374,7 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         return false;
     }
     bool direct_output_unchanged =
-        update_dovi_output && !reselect_direct_output;
+        (update_dovi_output || update_prefer_direct) && !reselect_direct_output;
     bool rebuild_video_out =
         reselect_direct_output ||
         (!hwdec_changed &&
@@ -9277,7 +9403,7 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
         struct mp_pin *filter_src =
             mpctx->vo_chain ? mpctx->vo_chain->filter_src : NULL;
         int64_t retained_video_wid = 0;
-        if (update_dovi_output && !wait_for_surfaces &&
+        if ((update_dovi_output || update_prefer_direct) && !wait_for_surfaces &&
             video_track && !filter_src)
             retained_video_wid = vo_get_video_frame_wid(mpctx->video_out);
         uninit_video_out(mpctx);

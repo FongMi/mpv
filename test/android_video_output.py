@@ -14,13 +14,14 @@ from vo_android_frame import function
 def generate(root, output):
     video = (root / "player/video.c").read_text(encoding="utf-8")
     source = "#if HAVE_ANDROID\n"
+    source += function(video, "is_android_dolby_vision_track")
     source += function(video, "should_prefer_android_hdr_output")
     source += "#endif\n"
     for name in ("android_direct_output_surfaces_ready", "is_android_direct_output_forced",
-                 "wants_android_direct_output", "should_use_android_direct_output"):
+                 "wants_android_direct_output", "prefers_android_direct_output",
+                 "should_use_android_direct_output",
+                 "should_use_android_dolby_vision_direct_output"):
         source += function(video, name)
-    direct_output = video.index("bool should_use_android_dolby_vision_direct_output(")
-    source += function(video[direct_output:], "should_use_android_dolby_vision_direct_output")
     source += function(video, "retry_android_dovi_p7")
     for name in ("is_android_dolby_vision_direct_output_active",
                  "android_video_output_changed", "init_video_out_for_track"):

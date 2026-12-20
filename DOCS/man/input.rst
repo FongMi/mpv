@@ -4056,6 +4056,15 @@ Property list
     same Surface. A layout resize can reuse that submission until video reset or
     reconfiguration; codec source dimensions are independent of View dimensions.
 
+``android-video-rect``
+    The recommended placement of the ``mediacodec_embed`` video Surface as
+    ``width:height:left:top:right:bottom``, in pixels of the specified viewport.
+    The bounds cover the whole video image and may extend past the viewport
+    when cropped, zoomed or panned. Keep ``--android-surface-size`` set to the
+    full viewport as the video Surface moves or changes size. The property is
+    unavailable until video is configured, or when the viewport, bounds or
+    resulting Surface size cannot be represented as Android View coordinates.
+
 ``vo-passes``
     Contains introspection about the VO's active render passes and their
     execution times. Not implemented by all VOs.

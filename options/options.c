@@ -260,6 +260,8 @@ static const m_option_t mp_vo_opt_list[] = {
     {"android-dolby-vision-output", OPT_CHOICE(android_dolby_vision_output,
         {"configured", ANDROID_DOLBY_VISION_OUTPUT_CONFIGURED},
         {"direct", ANDROID_DOLBY_VISION_OUTPUT_DIRECT}), .flags = UPDATE_VO},
+    {"android-prefer-direct-video-output", OPT_BOOL(android_prefer_direct_video_output),
+        .flags = UPDATE_VO},
     {"android-dovi-fel", OPT_CHOICE(android_dovi_fel,
         {"no", ANDROID_DOVI_FEL_NO}, {"require", ANDROID_DOVI_FEL_REQUIRE},
         {"auto", ANDROID_DOVI_FEL_AUTO}), .flags = UPDATE_VO | UPDATE_DEMUXER},

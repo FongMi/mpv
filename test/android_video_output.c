@@ -38,10 +38,11 @@ enum { PL_COLOR_TRC_UNKNOWN, PL_COLOR_TRC_SRGB, PL_COLOR_TRC_PQ, PL_COLOR_TRC_HL
 enum { GL_TARGET_HINT_AUTO = -1, GL_TARGET_HINT_OFF, GL_TARGET_HINT_ON };
 enum { AVCOL_TRC_UNSPECIFIED, AVCOL_TRC_BT709,
        AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67 };
-struct gl_video_opts { int target_trc, target_hint; };
+struct gl_video_opts { int target_trc, target_hint; bool interpolation; };
 typedef struct { int color_trc; } AVCodecParameters;
 struct mp_codec_params {
     void *dovi;
+    const char *codec;
     struct { int transfer; } color;
     AVCodecParameters *lav_codecpar;
     bool try_android_dovi_fel, prefer_android_dovi_p7;
@@ -49,6 +50,7 @@ struct mp_codec_params {
 enum { ANDROID_DOVI_FEL_NO, ANDROID_DOVI_FEL_REQUIRE, ANDROID_DOVI_FEL_AUTO };
 struct sh_stream {
     struct mp_codec_params *codec;
+    bool still_image;
 };
 struct demuxer { bool seekable; };
 struct playlist_entry { int64_t id; bool reloading; };
@@ -57,7 +59,7 @@ struct m_obj_settings { char *name; };
 struct mp_vo_opts {
     int64_t WinID, android_osd_wid;
     int android_dolby_vision_output, android_dovi_fel;
-    bool android_keep_video_frame;
+    bool android_keep_video_frame, android_prefer_direct_video_output;
     struct m_obj_settings *video_driver_list;
 };
 struct ra_ctx_opts { struct m_obj_settings *context_list; };
@@ -65,6 +67,9 @@ struct MPOpts {
     struct mp_vo_opts *vo;
     struct ra_ctx_opts *ra_ctx_opts;
     struct gl_video_opts *gl_video_opts;
+    const char *lavfi_complex;
+    struct m_obj_settings *vf_settings;
+    bool mediacodec_preferred;
     bool stream_auto_sel;
     int force_vo;
     const char *playing_msg, *osd_playing_msg;
@@ -82,6 +87,8 @@ struct track {
     struct demuxer *demuxer;
     struct mp_decoder_wrapper *dec;
     bool attached_picture;
+    bool image, is_external, android_direct_output_failed;
+    bool hdr10_fallback;
     bool selected;
 };
 struct vo_chain {
@@ -97,8 +104,11 @@ struct demux_reader_state { bool eof; };
 struct mp_image { int unused; };
 struct mp_log { int unused; };
 struct seek_params { int type, flags; double amount; };
+struct m_config_option { void *data; };
+struct m_config { struct m_config_option motion; };
 struct MPContext {
     struct MPOpts *opts;
+    struct m_config *mconfig;
     struct track *current_track[1][2];
     struct track *android_dolby_vision_direct_failed_track;
     struct vo *video_out;
@@ -150,6 +160,27 @@ static bool pl_color_transfer_is_hdr(int transfer)
 {
     return transfer == PL_COLOR_TRC_PQ || transfer == PL_COLOR_TRC_HLG;
 }
+
+static const char *bstr0(const char *str) { return str; }
+
+static struct m_config_option *m_config_get_co(struct m_config *config,
+                                               const char *name)
+{
+    assert(strcmp(name, "motion-interpolation") == 0);
+    return config ? &config->motion : NULL;
+}
+
+static bool track_uses_dovi_p7_hdr10_fallback(struct track *track)
+{
+    return track && track->hdr10_fallback;
+}
+
+static bool vd_lavc_hwdec_api_preferred(struct MPOpts *opts, const char *api,
+                                       const char *codec)
+{
+    assert(strcmp(api, "mediacodec") == 0 && codec);
+    return opts->mediacodec_preferred;
+}
 #endif
 
 static bool wants_android_dolby_vision_direct_output(struct MPContext *ctx,
@@ -178,7 +209,7 @@ static struct vo *init_video_out_by_name(void *global, struct vo_extra *extra,
         return &output;
     }
     assert(strcmp(name, "mediacodec_embed") == 0);
-    assert(extra->native_dovi_sink);
+    assert(!extra->android_dovi_fel);
     dovi_output.extra = *extra;
     return dovi_output_init_failed ? NULL : &dovi_output;
 }
@@ -916,6 +947,49 @@ static void test_dolby_vision_fel_output(void)
     direct_wanted = dovi_output_init_failed = false;
 }
 
+static void test_preferred_direct_output(void)
+{
+    struct mp_vo_opts vo_opts = {
+        .WinID = 10, .android_osd_wid = 20,
+        .android_prefer_direct_video_output = true,
+    };
+    struct gl_video_opts gl_opts = {0};
+    struct MPOpts opts = {
+        .vo = &vo_opts, .gl_video_opts = &gl_opts, .mediacodec_preferred = true,
+    };
+    struct mp_codec_params codec = {.codec = "hevc"};
+    struct sh_stream stream = {.codec = &codec};
+    struct track track = {.stream = &stream};
+    int motion = 0;
+    struct m_config config = {.motion.data = &motion};
+    struct MPContext ctx = {.opts = &opts, .mconfig = &config};
+
+    assert(should_use_android_direct_output(&ctx, &track) == HAVE_ANDROID);
+    motion = 1;
+    assert(!should_use_android_direct_output(&ctx, &track));
+    motion = 0;
+    codec.dovi = &codec;
+    assert(!should_use_android_direct_output(&ctx, &track));
+    codec.dovi = NULL;
+    track.hdr10_fallback = true;
+    assert(!should_use_android_direct_output(&ctx, &track));
+    track.hdr10_fallback = false;
+    vo_opts.android_osd_wid = 0;
+    assert(!should_use_android_direct_output(&ctx, &track));
+    vo_opts.android_osd_wid = 20;
+
+    if (HAVE_ANDROID) {
+        struct vo_extra extra = {0};
+        assert(init_video_out_for_track(&ctx, &track, &extra) == &dovi_output);
+        assert(!dovi_output.extra.native_dovi_sink);
+        dovi_output_init_failed = true;
+        assert(init_video_out_for_track(&ctx, &track, &extra) == &output);
+        assert(track.android_direct_output_failed);
+        dovi_output_init_failed = false;
+        assert(!should_use_android_direct_output(&ctx, &track));
+    }
+}
+
 static void test_output_policy_keeps_frame_without_video_track(void)
 {
     struct mp_vo_opts vo_opts = {
@@ -978,6 +1052,7 @@ static void test_output_policy_keeps_frame_without_video_track(void)
 int main(void)
 {
     test_lazy_stream_eof();
+    test_preferred_direct_output();
     if (!HAVE_ANDROID) {
         struct m_obj_settings gpu[] = {{"gpu"}, {NULL}};
         struct m_obj_settings android[] = {{"android"}, {NULL}};

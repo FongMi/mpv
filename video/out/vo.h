@@ -171,6 +171,13 @@ struct vo_android_surface_frame {
     int height;
 };
 
+struct vo_android_video_rect {
+    int64_t wid;
+    int width;
+    int height;
+    struct mp_rect rect;
+};
+
 // VOCTRL_UPDATE_PLAYBACK_STATE
 struct voctrl_playback_state {
     bool taskbar_progress;
@@ -614,6 +621,10 @@ void vo_android_publish_surface_frame(struct vo *vo,
     const struct vo_android_surface_frame *frame);
 void vo_get_android_surface_frame(struct vo *vo, const struct mp_vo_opts *opts,
     struct vo_android_surface_frame *frame);
+void vo_android_publish_video_rect(struct vo *vo,
+    const struct vo_android_video_rect *rect);
+bool vo_get_android_video_rect(struct vo *vo, const struct mp_vo_opts *opts,
+    struct vo_android_video_rect *rect);
 bool vo_get_android_video_surface_transform(struct vo *vo);
 #endif
 bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts);
