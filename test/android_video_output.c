@@ -154,6 +154,15 @@ static int executed_seeks, restart_events;
 static bool output_init_failed;
 static bool dovi_output_init_failed;
 static int filter_connections;
+static int mediacodec_policy_option;
+static int hwdec_api_option;
+
+static bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
+                                            const void *opt)
+{
+    (void)opts;
+    return opt == &mediacodec_policy_option || opt == &hwdec_api_option;
+}
 
 #if HAVE_ANDROID
 static bool pl_color_transfer_is_hdr(int transfer)
@@ -947,6 +956,38 @@ static void test_dolby_vision_fel_output(void)
     direct_wanted = dovi_output_init_failed = false;
 }
 
+static void test_mediacodec_policy_rebuilds_decoder_surface(void)
+{
+    struct mp_vo_opts vo_opts = {.WinID = 10, .android_osd_wid = 20};
+    struct gl_video_opts gl_opts = {0};
+    struct MPOpts opts = {.vo = &vo_opts, .gl_video_opts = &gl_opts};
+    struct mp_codec_params codec = {.codec = "h264"};
+    struct sh_stream stream = {.codec = &codec};
+    struct track track = {.stream = &stream};
+    struct MPContext ctx = {
+        .opts = &opts, .video_out = &output, .vo_chain = &chain,
+        .ao_chain = &audio_output, .video_pts = MP_NOPTS_VALUE,
+    };
+    ctx.current_track[0][STREAM_VIDEO] = &track;
+    chain.track = &track;
+    int old_destroyed = destroyed;
+    int old_initialized = initialized;
+
+    assert(!update_video_output(&ctx, NULL, true));
+    assert(destroyed == old_destroyed && initialized == old_initialized);
+    assert(update_video_output(&ctx, &mediacodec_policy_option, true) ==
+           HAVE_ANDROID);
+    assert(destroyed == old_destroyed + HAVE_ANDROID);
+    assert(initialized == old_initialized + HAVE_ANDROID);
+    assert(ctx.current_track[0][STREAM_VIDEO] == &track);
+    assert(ctx.ao_chain == &audio_output);
+    assert(update_video_output(&ctx, &hwdec_api_option, true) == HAVE_ANDROID);
+    assert(destroyed == old_destroyed + 2 * HAVE_ANDROID);
+    assert(initialized == old_initialized + 2 * HAVE_ANDROID);
+    assert(ctx.current_track[0][STREAM_VIDEO] == &track);
+    assert(ctx.ao_chain == &audio_output);
+}
+
 static void test_preferred_direct_output(void)
 {
     struct mp_vo_opts vo_opts = {
@@ -1165,6 +1206,7 @@ int main(void)
     test_dolby_vision_fel_output();
     test_output_policy_keeps_frame_without_video_track();
     test_hdr_output_policy();
+    test_mediacodec_policy_rebuilds_decoder_surface();
     puts("Android OSD routing, Surface detach/restore and output policy contracts passed");
     return 0;
 }

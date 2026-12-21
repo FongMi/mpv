@@ -67,6 +67,7 @@
 #include "osdep/getpid.h"
 #include "video/out/vo.h"
 #include "video/csputils.h"
+#include "video/decode/vd_lavc.h"
 #include "video/hwdec.h"
 #include "audio/aframe.h"
 #include "audio/format.h"
@@ -2329,6 +2330,8 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
                         .unavailable = !p.decoder},
         {"decoder-desc", SUB_PROP_STR(p.decoder_desc),
                         .unavailable = !p.decoder_desc},
+        {"decoder-component", SUB_PROP_STR(p.decoder_component),
+                        .unavailable = !p.decoder_component},
         {"codec",       SUB_PROP_STR(p.codec),
                         .unavailable = !p.codec},
         {"codec-desc",  SUB_PROP_STR(p.codec_desc),
@@ -4392,19 +4395,33 @@ static int mp_property_keylist(void *ctx, struct m_property *prop,
     return M_PROPERTY_NOT_IMPLEMENTED;
 }
 
-static int get_decoder_entry(int item, int action, void *arg, void *ctx)
+static int get_codec_entry(struct mp_decoder_entry *entry, int action,
+                           void *arg, bool decoder)
 {
-    struct mp_decoder_list *codecs = ctx;
-    struct mp_decoder_entry *c = &codecs->entries[item];
+    bool mediacodec = decoder &&
+                      mp_decoder_supports_mediacodec_name(entry->decoder);
 
     struct m_sub_property props[] = {
-        {"codec",       SUB_PROP_STR(c->codec)},
-        {"driver" ,     SUB_PROP_STR(c->decoder)},
-        {"description", SUB_PROP_STR(c->desc)},
+        {"codec",       SUB_PROP_STR(entry->codec)},
+        {"driver",      SUB_PROP_STR(entry->decoder)},
+        {"description", SUB_PROP_STR(entry->desc)},
+        {decoder ? "mediacodec" : NULL, SUB_PROP_BOOL(mediacodec)},
         {0}
     };
 
     return m_property_read_sub(props, action, arg);
+}
+
+static int get_decoder_entry(int item, int action, void *arg, void *ctx)
+{
+    struct mp_decoder_list *codecs = ctx;
+    return get_codec_entry(&codecs->entries[item], action, arg, true);
+}
+
+static int get_encoder_entry(int item, int action, void *arg, void *ctx)
+{
+    struct mp_decoder_list *codecs = ctx;
+    return get_codec_entry(&codecs->entries[item], action, arg, false);
 }
 
 static int mp_property_decoders(void *ctx, struct m_property *prop,
@@ -4435,7 +4452,7 @@ static int mp_property_encoders(void *ctx, struct m_property *prop,
     struct mp_decoder_list *codecs = talloc_zero(NULL, struct mp_decoder_list);
     mp_add_lavc_encoders(codecs);
     int r = m_property_read_list(action, arg, codecs->num_entries,
-                                 get_decoder_entry, codecs);
+                                 get_encoder_entry, codecs);
     talloc_free(codecs);
     return r;
 }
@@ -9375,8 +9392,12 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
     }
     bool direct_output_unchanged =
         (update_dovi_output || update_prefer_direct) && !reselect_direct_output;
+    // Release the previous MediaCodec producer before reusing its output.
+    bool replace_decoder_surface =
+        HAVE_ANDROID && video_track && hwdec_changed &&
+        vd_lavc_hwdec_selection_changed(opts, opt_ptr);
     bool rebuild_video_out =
-        reselect_direct_output ||
+        replace_decoder_surface || reselect_direct_output ||
         (!hwdec_changed &&
          !direct_output_unchanged &&
          (!update_vo_in_place ||
@@ -9438,6 +9459,13 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
     struct m_config_option *co = callback->co;
     void *opt_ptr = co ? co->data : NULL;
     uint64_t flags = callback->flags;
+    bool hwdec_selection_changed =
+        vd_lavc_hwdec_selection_changed(opts, opt_ptr);
+
+    // MediaCodec component and class options inherit UPDATE_VD. Use the
+    // hardware decoder path so the output Surface is also replaced.
+    if (hwdec_selection_changed && (flags & UPDATE_VD))
+        flags = (flags & ~UPDATE_VD) | UPDATE_HWDEC;
 
     if (flags & UPDATE_TERM)
         mp_update_logging(mpctx, false);
@@ -9482,11 +9510,14 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
         struct mp_decoder_wrapper *dec = track ? track->dec : NULL;
         // Changing fallback policy cannot change an active hardware decoder's
         // output. Avoid reopening its codec or retrying direct Android output.
-        if (dec && mp_decoder_wrapper_control(dec, VDCTRL_UPDATE_HWDEC_POLICY,
-                                               NULL) == CONTROL_OK)
+        if (dec && !hwdec_selection_changed &&
+            mp_decoder_wrapper_control(dec, VDCTRL_UPDATE_HWDEC_POLICY,
+                                       NULL) == CONTROL_OK)
             flags &= ~UPDATE_HWDEC;
     }
 
+    // Recover only a track that failed under the previous decoder policy.
+    bool no_video_track = !mpctx->current_track[0][STREAM_VIDEO];
     bool video_chain_reinitialized = false;
     if (flags & UPDATE_VO) {
         video_chain_reinitialized =
@@ -9538,6 +9569,12 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
             // filter chain might not change (which normally triggers this), but
             // hwdec will.
             mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
+        } else if (!track && no_video_track &&
+                   (!co || strcmp(co->name, "hwdec") == 0 ||
+                    strcmp(co->name, "hwdec-codecs") == 0 ||
+                    hwdec_selection_changed))
+        {
+            retry_failed_video_decoder(mpctx);
         }
     }
 
@@ -9549,12 +9586,19 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
     if (flags & UPDATE_DEMUXER)
         mpctx->demuxer_changed = true;
 
-    if (flags & UPDATE_AD && mpctx->ao_chain) {
-        uninit_audio_chain(mpctx);
-        // An encoded-output policy change must negotiate a fresh AO format.
-        if (co && strcmp(co->name, "audio-spdif") == 0)
-            uninit_audio_out(mpctx);
-        reinit_audio_chain(mpctx);
+    if (flags & UPDATE_AD) {
+        bool audio_policy_changed = co &&
+            (strcmp(co->name, "audio-software-only") == 0 ||
+             strcmp(co->name, "audio-decoder-mode") == 0 ||
+             strcmp(co->name, "ad-mediacodec") == 0);
+        if (audio_policy_changed) {
+            reinit_audio_decoder_policy(mpctx);
+        } else if (mpctx->ao_chain) {
+            uninit_audio_chain(mpctx);
+            if (co && strcmp(co->name, "audio-spdif") == 0)
+                uninit_audio_out(mpctx);
+            reinit_audio_chain(mpctx);
+        }
     }
 
     if (flags & UPDATE_VD && mpctx->vo_chain) {

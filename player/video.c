@@ -79,6 +79,7 @@ bool android_dovi_fel_auto_enabled(struct MPContext *mpctx)
     struct m_obj_settings *vo = opts->vo->video_driver_list;
     const char *driver = vo ? vo[0].name : NULL;
     return opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+           !vd_lavc_mediacodec_software_requested(opts) &&
            (!driver || !driver[0] || strcmp(driver, "gpu-next") == 0 ||
             strcmp(driver, "gpu") == 0) &&
            opts->play_dir > 0 && !mpctx->encode_lavc_ctx &&
@@ -762,6 +763,33 @@ err_out:
         handle_video_init_failure(mpctx, track);
     }
     return false;
+}
+
+void retry_failed_video_decoder(struct MPContext *mpctx)
+{
+    int vid = mpctx->opts->stream_id[0][STREAM_VIDEO];
+    if (!mpctx->playback_initialized || mpctx->stop_play || mpctx->vo_chain ||
+        mpctx->current_track[0][STREAM_VIDEO] || vid == -2 ||
+        (vid < 0 && !mpctx->opts->stream_auto_sel))
+        return;
+
+    // Retry eligibility is tied to the decoder policy that just changed.
+    bool failed = false;
+    for (int n = 0; n < mpctx->num_tracks; n++) {
+        struct track *track = mpctx->tracks[n];
+        if (track->type == STREAM_VIDEO && track->dec_failed &&
+            (vid < 0 || track->user_tid == vid))
+        {
+            track->dec_failed = false;
+            failed = true;
+        }
+    }
+
+    if (failed) {
+        struct track *track = select_default_track(mpctx, 0, STREAM_VIDEO);
+        if (track)
+            mp_switch_track(mpctx, STREAM_VIDEO, track, 0);
+    }
 }
 
 void reinit_video_chain(struct MPContext *mpctx)

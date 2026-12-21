@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#define AV_CODEC_CAP_HARDWARE (1 << 18)
+#define AV_CODEC_CAP_HYBRID (1 << 19)
+
 #ifndef HAVE_ANDROID
 #define HAVE_ANDROID 1
 #endif
@@ -26,6 +29,7 @@
 #define UPDATE_VOL (UINT64_C(1) << 5)
 #define UPDATE_LAVFI_COMPLEX (UINT64_C(1) << 6)
 #define UPDATE_VIDEO (UINT64_C(1) << 7)
+#define UPDATE_VD (UINT64_C(1) << 8)
 #define MP_NOPTS_VALUE (-1e20)
 #define MPSEEK_ABSOLUTE 1
 #define MPSEEK_EXACT 1
@@ -39,7 +43,10 @@
 #undef HWDEC_POLICY_TYPES
 
 enum mp_hwdec_role { HWDEC_ROLE_DEFAULT, HWDEC_ROLE_DOVI_BL, HWDEC_ROLE_DOVI_EL };
-typedef struct AVCodec { const char *name; } AVCodec;
+typedef struct AVCodec {
+    const char *name;
+    int capabilities;
+} AVCodec;
 typedef struct AVCodecContext {
     int has_b_frames;
     const AVCodec *codec;
@@ -71,21 +78,31 @@ struct priv {
     struct mp_decoder *decoder;
     char *cur_hwdec;
 };
-struct track { struct mp_decoder_wrapper *dec; };
-struct MPOpts { int unused; };
+struct track {
+    struct mp_decoder_wrapper *dec;
+    int type, user_tid;
+    bool dec_failed;
+};
+struct MPOpts {
+    int stream_id[1][1];
+    bool stream_auto_sel;
+};
 struct MPContext {
     struct MPOpts *opts;
     struct track *current_track[1][1];
+    struct track **tracks;
+    int num_tracks, stop_play;
     double video_pts;
-    void *video_out;
-    bool rebuild_chain;
+    void *video_out, *vo_chain;
+    bool rebuild_chain, rebuild_failed, playback_initialized;
 };
-struct m_config_option { void *data; };
+struct m_config_option { void *data; const char *name; };
 struct mp_option_callback { struct m_config_option *co; uint64_t flags; };
 
 static int decoder_opens, suspends, resumes, seeks, executed_seeks;
 static int output_updates, vo_rebuilds, chain_updates, notifications;
 static bool last_output_hwdec;
+static int video_codec_class;
 static bool update_hwdec_options(vd_ffmpeg_ctx *ctx);
 static bool m_config_cache_get_next_changed(struct m_config_cache *cache,
                                            void **opt);
@@ -139,10 +156,39 @@ static bool update_video_output(struct MPContext *mpctx, void *opt_ptr,
     if (mpctx->rebuild_chain) {
         vo_rebuilds++;
         struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+        if (mpctx->rebuild_failed) {
+            track->dec_failed = true;
+            mpctx->current_track[0][STREAM_VIDEO] = NULL;
+            return false;
+        }
         mp_decoder_wrapper_control(track->dec, VDCTRL_REINIT, NULL);
         return true;
     }
     return false;
+}
+static bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
+                                            const void *opt)
+{
+    (void)opts;
+    return opt == &video_codec_class;
+}
+static struct track *select_default_track(struct MPContext *mpctx, int order,
+                                          int type)
+{
+    assert(order == 0 && type == STREAM_VIDEO);
+    int tid = mpctx->opts->stream_id[order][type];
+    for (int i = 0; i < mpctx->num_tracks; i++) {
+        struct track *track = mpctx->tracks[i];
+        if (!track->dec_failed && (tid < 0 || tid == track->user_tid))
+            return track;
+    }
+    return NULL;
+}
+static void mp_switch_track(struct MPContext *mpctx, int type,
+                            struct track *track, int flags)
+{
+    assert(type == STREAM_VIDEO && !flags && track);
+    mpctx->current_track[0][type] = track;
 }
 static void update_vo_chain_el_state(struct MPContext *mpctx)
 {
@@ -456,6 +502,70 @@ static void test_recovery(void)
     callback(&f, UPDATE_HWDEC);
     assert(output_updates == 1 && vo_rebuilds == 1 && decoder_opens == 1);
     assert(!seeks && !chain_updates && !notifications);
+
+    // A component change inherited UPDATE_VD, even with a fallback update pending.
+    struct m_config_option co = {
+        .name = "vd-mediacodec", .data = &video_codec_class,
+    };
+    struct mp_option_callback update = {.co = &co, .flags = UPDATE_VD};
+    f.current.software_fallback = 3;
+    pending(&f, FALLBACK);
+    reset_counts();
+    mp_option_run_callback(&f.player, &update);
+    assert(last_output_hwdec && vo_rebuilds == 1 && decoder_opens == 1);
+    assert(!seeks && !chain_updates && !notifications);
+#endif
+}
+
+static void test_decoder_reselection_requires_a_policy_change(void)
+{
+    struct fixture f;
+    init_fixture(&f, true);
+    f.player.current_track[0][STREAM_VIDEO] = NULL;
+    f.player.playback_initialized = true;
+    f.track.user_tid = 2;
+    f.track.dec_failed = true;
+    struct track *tracks[] = {&f.track};
+    f.player.tracks = tracks;
+    f.player.num_tracks = 1;
+    f.opts.stream_auto_sel = true;
+    f.opts.stream_id[0][STREAM_VIDEO] = -1;
+    struct m_config_option co = {.name = "hwdec-software-fallback"};
+    struct mp_option_callback update = {.co = &co, .flags = UPDATE_HWDEC};
+
+    mp_option_run_callback(&f.player, &update);
+    assert(!f.player.current_track[0][STREAM_VIDEO] && f.track.dec_failed);
+
+    co.name = "vd-mediacodec-mode";
+    co.data = &video_codec_class;
+    update.flags = UPDATE_VD;
+    mp_option_run_callback(&f.player, &update);
+    assert(f.player.current_track[0][STREAM_VIDEO] == &f.track);
+    assert(!f.track.dec_failed && f.opts.stream_id[0][STREAM_VIDEO] == -1);
+
+    f.player.current_track[0][STREAM_VIDEO] = NULL;
+    f.track.dec_failed = true;
+    f.opts.stream_id[0][STREAM_VIDEO] = -2;
+    co.name = "hwdec";
+    co.data = NULL;
+    update.flags = UPDATE_HWDEC;
+    mp_option_run_callback(&f.player, &update);
+    assert(!f.player.current_track[0][STREAM_VIDEO] && f.track.dec_failed);
+
+    f.opts.stream_id[0][STREAM_VIDEO] = f.track.user_tid;
+    mp_option_run_callback(&f.player, &update);
+    assert(f.player.current_track[0][STREAM_VIDEO] == &f.track);
+    assert(!f.track.dec_failed && f.opts.stream_id[0][STREAM_VIDEO] == f.track.user_tid);
+
+#if HAVE_ANDROID
+    f.player.rebuild_chain = f.player.rebuild_failed = true;
+    mp_option_run_callback(&f.player, &update);
+    assert(!f.player.current_track[0][STREAM_VIDEO] && f.track.dec_failed);
+
+    f.player.rebuild_chain = false;
+    mp_option_run_callback(&f.player, &update);
+    assert(f.player.current_track[0][STREAM_VIDEO] == &f.track);
+    assert(!f.track.dec_failed && f.opts.stream_id[0][STREAM_VIDEO] == f.track.user_tid);
 #endif
 }
 
@@ -504,13 +614,33 @@ static void test_group(void)
     }
 }
 
+static void test_software_only_decoder_candidates(void)
+{
+    const AVCodec software = {.name = "hevc"};
+    const AVCodec hardware = {.name = "hevc_mediacodec",
+                              .capabilities = AV_CODEC_CAP_HARDWARE};
+    const AVCodec hybrid = {.name = "hevc_hybrid",
+                            .capabilities = AV_CODEC_CAP_HYBRID};
+
+    assert(video_decoder_allowed(&software, true));
+    assert(!video_decoder_allowed(&hardware, true));
+    assert(!video_decoder_allowed(&hybrid, true));
+    assert(video_decoder_allowed(&software, false));
+    assert(video_decoder_allowed(&hardware, false));
+    assert(video_decoder_allowed(&hybrid, false));
+    assert(!video_decoder_allowed(NULL, true));
+    assert(!video_decoder_allowed(NULL, false));
+}
+
 int main(void)
 {
+    test_software_only_decoder_candidates();
     test_codec_name();
     test_fel_failure();
     test_mode_switches();
     test_pending_selection();
     test_recovery();
+    test_decoder_reselection_requires_a_policy_change();
     test_group();
     puts("Hardware decoder policy contracts passed.");
     return 0;

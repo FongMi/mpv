@@ -3794,6 +3794,9 @@ Property list
     ``track-list/N/decoder-desc``
         If this track is being decoded, the human-readable decoder name,
 
+    ``track-list/N/decoder-component``
+        The active platform decoder component name, when reported by the decoder.
+
     ``track-list/N/demux-w``, ``track-list/N/demux-h``
         Video size hint as indicated by the container. (Not always accurate.)
 
@@ -3893,6 +3896,7 @@ Property list
                 "ff-index"          MPV_FORMAT_INT64
                 "decoder"           MPV_FORMAT_STRING
                 "decoder-desc"      MPV_FORMAT_STRING
+                "decoder-component" MPV_FORMAT_STRING
                 "demux-w"           MPV_FORMAT_INT64
                 "demux-h"           MPV_FORMAT_INT64
                 "demux-crop-x"      MPV_FORMAT_INT64
@@ -4341,6 +4345,10 @@ Property list
     ``description``
         Human readable description of the decoder and codec.
 
+    ``mediacodec``
+        Whether the decoder supports selecting an Android MediaCodec component
+        with ``--ad-mediacodec`` or ``--vd-mediacodec``.
+
     When querying the property with the client API using ``MPV_FORMAT_NODE``,
     or with Lua ``mp.get_property_native``, this will return a mpv_node with
     the following contents:
@@ -4352,9 +4360,11 @@ Property list
                 "codec"         MPV_FORMAT_STRING
                 "driver"        MPV_FORMAT_STRING
                 "description"   MPV_FORMAT_STRING
+                "mediacodec"    MPV_FORMAT_FLAG
 
 ``encoder-list``
-    List of libavcodec encoders. This has the same format as ``decoder-list``.
+    List of libavcodec encoders. This has the same format as ``decoder-list``
+    without the ``mediacodec`` field.
     The encoder names (``driver`` entries) can be passed to ``--ovc`` and
     ``--oac`` (without the ``lavc:`` prefix required by ``--vd`` and ``--ad``).
 

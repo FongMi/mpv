@@ -3,10 +3,11 @@ local source = file:read("*a"):gsub("\r\n", "\n")
 file:close()
 local body = assert(source:match("\n(local function append_dolby_vision.-\nend)\n"))
 local decoder_output = assert(source:match("\n(local function append_decoder_output.-\nend)\n"))
+local decoder = assert(source:match("\n(local function append_decoder%(s, track%).-\nend)\n"))
 local compile = loadstring or load
 local factory = assert(compile("return function(mp, append, format)\n" .. body .. "\n" ..
-                              decoder_output ..
-                              "\nreturn append_dolby_vision, append_decoder_output\nend"))()
+                              decoder_output .. "\n" .. decoder ..
+                              "\nreturn append_dolby_vision, append_decoder_output, append_decoder\nend"))()
 
 local properties = {}
 local function get_property(name)
@@ -15,8 +16,8 @@ end
 local function append(page, value, options)
     page[options.prefix] = value
 end
-local add_dolby_vision, add_decoder_output = factory({get_property_native=get_property,
-                                                    get_property=get_property}, append, string.format)
+local add_dolby_vision, add_decoder_output, add_decoder =
+    factory({get_property_native=get_property, get_property=get_property}, append, string.format)
 
 local function route(source_profile, profile, decoder)
     local page = {}
@@ -36,11 +37,11 @@ assert(active == "P7 FEL · Dual MediaCodec + Vulkan")
 assert(fel["BL Decoder:"] == "hevc_mediacodec")
 assert(fel["EL Decoder:"] == "hevc_mediacodec")
 assert(fel["FEL Frames:"] == 53)
+properties["dolby-vision-fel-info"] = nil
 assert(route(7, 8) == "P7 → P8.1")
 assert(route(7, nil) == "P7 → HDR10 (BL)")
 assert(route(nil, 5) == "P5")
 assert(route(nil, nil) == "")
-properties["dolby-vision-fel-info"] = nil
 local preserved, inactive = route(nil, 7)
 assert(preserved == "P7")
 assert(inactive["FEL Frames:"] == nil)
@@ -56,3 +57,7 @@ assert(page["Decoder Output:"] == nil)
 properties["video-dec-params"] = {pixelformat="p010", primaries="bt.2020", gamma="pq"}
 add_decoder_output(page)
 assert(page["Decoder Output:"] == "p010 / bt.2020 / pq")
+add_decoder(page, {decoder="hevc_mediacodec", ["decoder-component"]="c2.qti.hevc.decoder"})
+assert(page["Decoder:"] == "c2.qti.hevc.decoder")
+add_decoder(page, {decoder="hevc"})
+assert(page["Decoder:"] == "hevc")

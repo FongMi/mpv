@@ -1343,6 +1343,26 @@ Video
     Set this option only if you have reason to believe the automatically
     determined value is wrong.
 
+``--vd-mediacodec=<codec>=<component>[,...]``
+    Select specific Android MediaCodec components for video codecs. The keys
+    are the canonical codec names from ``decoder-list``, such as ``h264``.
+    For matching tracks, this requires the named component and takes precedence
+    over ``--hwdec``. This requires FFmpeg MediaCodec decoders with the
+    ``codec_name`` option.
+
+``--vd-mediacodec-mode=<auto|hardware|software>``
+    Require an Android MediaCodec video decoder of the specified class. By
+    default, ``auto`` leaves selection to ``--vd-mediacodec`` and ``--hwdec``.
+    A required class takes precedence over those options and does not fall
+    back to FFmpeg software decoding. This requires the FFmpeg MediaCodec
+    ``codec_mode`` option.
+
+``--video-software-only=<yes|no>``
+    Require a software video decoder (default: no). This disables hardware
+    acceleration and excludes hardware and hybrid FFmpeg decoder wrappers,
+    including MediaCodec. It takes precedence over ``--hwdec``,
+    ``--hwdec-software-fallback``, ``--vd-mediacodec`` and ``--vd-mediacodec-mode``.
+
 ``--hwdec=<api1,api2,...|no|auto|auto-copy>``
     Specify the hardware video decoding API that should be used if possible.
     Whether hardware decoding is actually done depends on the video codec. If
@@ -2204,6 +2224,34 @@ Audio
 
         Enabling compressed audio passthrough (AC3 and DTS via SPDIF/HDMI) with
         this option is not possible. Use ``--audio-spdif`` instead.
+
+``--audio-software-only=<yes|no>``
+    Use only software audio decoders (default: ``no``). This excludes hardware
+    and hybrid audio decoders and disables compressed audio passthrough. The
+    ``--ad`` list still sets the priority among eligible decoders. If no
+    eligible decoder is available, audio decoding fails for that track.
+    Changing this option during playback reinitializes a regular audio chain.
+    When encoding with ``--o`` or using ``--lavfi-complex``, audio decoders pick up
+    the option the next time they are opened. Video decoding is controlled
+    separately by ``--hwdec``.
+
+``--ad-mediacodec=<codec>=<component>[,...]``
+    Select specific Android MediaCodec components for audio codecs. The keys
+    are the canonical codec names from ``decoder-list``, such as ``aac``.
+    For matching tracks, this requires the named component and disables
+    compressed audio passthrough. ``--audio-software-only=yes`` takes precedence.
+    This requires FFmpeg MediaCodec decoders with the ``codec_name`` option.
+    When encoding or using ``--lavfi-complex``, changes take effect the next
+    time the audio decoder is opened.
+
+``--audio-decoder-mode=<auto|hardware|software|ffmpeg>``
+    Require an Android MediaCodec audio decoder of the specified class, or
+    use FFmpeg software decoding with ``ffmpeg``. These modes disable audio
+    passthrough and take precedence over ``--ad-mediacodec``. The default,
+    ``auto``, uses the usual audio decoder selection and honors
+    ``--audio-software-only``. Video decoder selection is independent. If a
+    live change cannot open a manually selected audio track, selecting a
+    compatible decoder policy can reopen the same track.
 
 ``--volume=<value>``
     Set the startup volume. 0 means silence, 100 means no volume reduction or

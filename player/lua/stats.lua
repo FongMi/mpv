@@ -1326,6 +1326,13 @@ local function append_decoder_output(s)
 end
 
 
+local function append_decoder(s, track)
+    if track then
+        append(s, track["decoder-component"] or track["decoder"], {prefix="Decoder:"})
+    end
+end
+
+
 local function add_video(s)
     local r = mp.get_property_native("video-params")
     local ro = mp.get_property_native("video-out-params")
@@ -1343,14 +1350,11 @@ local function add_video(s)
     if track and append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""}) then
         append(s, track["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
                no_prefix_markup=true, suffix="]"})
-        if track["codec"] ~= track["decoder"] then
-            append(s, track["decoder"], {prefix="[", nl="", indent=" ", prefix_sep="",
-                   no_prefix_markup=true, suffix="]"})
-        end
         append_property(s, "hwdec-current", {prefix="HW:", nl="",
                         indent=o.prefix_sep .. o.prefix_sep,
                         no_prefix_markup=false, suffix=""}, {no=true, [""]=true}, true)
     end
+    append_decoder(s, track)
     append_dolby_vision(s, track)
     append_decoder_output(s)
     local has_prefix = false
@@ -1458,13 +1462,10 @@ local function add_audio(s)
         append(s, track["codec-desc"], {prefix_sep="", nl="", indent=""})
         append(s, track["codec-profile"], {prefix="[", nl="", indent=" ", prefix_sep="",
                no_prefix_markup=true, suffix="]"})
-        if track["codec"] ~= track["decoder"] then
-            append(s, track["decoder"], {prefix="[", nl="", indent=" ", prefix_sep="",
-                   no_prefix_markup=true, suffix="]"})
-        end
     end
     append_property(s, "current-ao", {prefix="AO:", nl="",
                                       indent=o.prefix_sep .. o.prefix_sep})
+    append_decoder(s, track)
     if output and output.format then
         local output_type = "PCM"
         if output.format:match("^spdif%-") then

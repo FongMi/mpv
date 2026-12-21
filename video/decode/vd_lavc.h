@@ -21,6 +21,10 @@
 
 struct MPOpts;
 
+bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
+                                     const void *opt);
+bool vd_lavc_mediacodec_software_requested(const struct MPOpts *opts);
+
 // Whether the ordered --hwdec list prefers a direct method from this API.
 // This follows selection order without probing device availability.
 bool vd_lavc_hwdec_api_preferred(const struct MPOpts *opts, const char *api,

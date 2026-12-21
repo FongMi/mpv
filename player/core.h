@@ -554,6 +554,7 @@ void update_playback_speed(struct MPContext *mpctx);
 void uninit_audio_out(struct MPContext *mpctx);
 void uninit_audio_chain(struct MPContext *mpctx);
 void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track);
+void reinit_audio_decoder_policy(struct MPContext *mpctx);
 float audio_get_gain(struct MPContext *mpctx);
 void audio_update_volume(struct MPContext *mpctx);
 void reload_audio_output(struct MPContext *mpctx);
@@ -753,6 +754,7 @@ bool is_android_direct_output_active(struct MPContext *mpctx);
 bool android_video_output_changed(struct MPContext *mpctx, struct track *track);
 int64_t get_android_retained_video_wid(struct MPContext *mpctx);
 void reinit_video_chain(struct MPContext *mpctx);
+void retry_failed_video_decoder(struct MPContext *mpctx);
 void reinit_video_chain_with_retained_frame(struct MPContext *mpctx,
                                             int64_t retained_video_wid);
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);

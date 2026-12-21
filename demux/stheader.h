@@ -142,6 +142,9 @@ struct mp_codec_params {
     // Usually corresponds to AVCodec.long_name
     const char *_Atomic decoder_desc;
 
+    // Platform component name, when reported by the active decoder.
+    const char *_Atomic decoder_component;
+
     // Usually a FourCC, exact meaning depends on codec.
     unsigned int codec_tag;
 

@@ -24,8 +24,10 @@
 
 #include "config.h"
 
+#include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
 #include <libavutil/common.h>
+#include <libavutil/opt.h>
 #include <libavutil/rational.h>
 
 #include "options/options.h"
@@ -105,6 +107,9 @@ struct dec_wrapper_opts {
     char *audio_decoders;
     char *video_decoders;
     char *audio_spdif;
+    bool audio_software_only;
+    int audio_decoder_mode;
+    char **audio_mediacodec;
     struct dec_queue_opts *vdec_queue_opts;
     struct dec_queue_opts *adec_queue_opts;
     int64_t video_reverse_size;
@@ -127,6 +132,14 @@ const struct m_sub_options dec_wrapper_conf = {
         {"audio-spdif", OPT_STRING(audio_spdif),
             .flags = UPDATE_AD,
             .help = decoder_list_help},
+        {"audio-software-only", OPT_BOOL(audio_software_only),
+            .flags = UPDATE_AD},
+        {"audio-decoder-mode", OPT_CHOICE(audio_decoder_mode,
+            {"auto", MP_DECODER_MODE_AUTO}, {"hardware", MP_DECODER_MODE_HARDWARE},
+            {"software", MP_DECODER_MODE_SOFTWARE}, {"ffmpeg", MP_DECODER_MODE_FFMPEG}),
+            .flags = UPDATE_AD},
+        {"ad-mediacodec", OPT_KEYVALUELIST(audio_mediacodec),
+            .flags = UPDATE_AD},
         {"video-rotate", OPT_CHOICE(video_rotate, {"no", -1}),
             .flags = UPDATE_IMGPAR, M_RANGE(0, 359)},
         {"video-aspect-override", OPT_ASPECT(movie_aspect),
@@ -481,6 +494,7 @@ static void decf_destroy(struct mp_filter *f)
         p->decoder = NULL;
         p->codec->decoder = NULL;
         p->codec->decoder_desc = NULL;
+        p->codec->decoder_component = NULL;
     }
 
     decf_reset(f);
@@ -511,11 +525,40 @@ static const char *passthrough_codecs(struct priv *p)
     return p->opts->audio_spdif;
 }
 
+bool mp_decoder_supports_mediacodec_name(const char *decoder)
+{
+    const AVCodec *codec = avcodec_find_decoder_by_name(decoder);
+    const AVClass *priv_class = codec ? codec->priv_class : NULL;
+    return priv_class && codec->wrapper_name &&
+           strcmp(codec->wrapper_name, "mediacodec") == 0 &&
+           av_opt_find(&priv_class, "codec_name", NULL, 0,
+                       AV_OPT_SEARCH_FAKE_OBJ);
+}
+
+const char *mp_get_mediacodec_name(char **names, const char *codec)
+{
+    for (int n = 0; names && names[n] && codec; n += 2) {
+        if (strcmp(names[n], codec) == 0 && names[n + 1][0])
+            return names[n + 1];
+    }
+    return NULL;
+}
+
+const char *mp_get_mediacodec_mode(int mode)
+{
+    switch (mode) {
+    case MP_DECODER_MODE_HARDWARE: return "hardware";
+    case MP_DECODER_MODE_SOFTWARE: return "software";
+    default: return NULL;
+    }
+}
+
 static bool reinit_decoder(struct priv *p, bool reset)
 {
     if (p->decoder)
         talloc_free(p->decoder->f);
     p->decoder = NULL;
+    p->codec->decoder_component = NULL;
 
     if (reset) {
         reset_decoder_state(p);
@@ -528,6 +571,9 @@ static bool reinit_decoder(struct priv *p, bool reset)
     struct mp_decoder_list *list = NULL;
     char *user_list = NULL;
     char *fallback = NULL;
+    bool software_audio = false;
+    const char *mediacodec_name = NULL;
+    const char *mediacodec_mode = NULL;
 
     if (p->codec->type == STREAM_VIDEO) {
         driver = &vd_lavc;
@@ -537,9 +583,19 @@ static bool reinit_decoder(struct priv *p, bool reset)
         driver = &ad_lavc;
         user_list = p->opts->audio_decoders;
         fallback = "aac";
+        int mode = p->opts->audio_decoder_mode;
+        software_audio = mode == MP_DECODER_MODE_FFMPEG ||
+                         (mode == MP_DECODER_MODE_AUTO && p->opts->audio_software_only);
+        mediacodec_mode = mp_get_mediacodec_mode(mode);
+        if (!software_audio && !mediacodec_mode)
+            mediacodec_name = mp_get_mediacodec_name(p->opts->audio_mediacodec,
+                                                   p->codec->codec);
+        if (mediacodec_name || mediacodec_mode)
+            user_list = NULL;
 
         mp_mutex_lock(&p->cache_lock);
-        bool try_spdif = p->try_spdif && p->play_dir > 0;
+        bool try_spdif = !software_audio && !mediacodec_name && !mediacodec_mode &&
+                         p->try_spdif && p->play_dir > 0;
         bool try_raw = p->try_raw;
         const char *codecs = passthrough_codecs(p);
         mp_mutex_unlock(&p->cache_lock);
@@ -589,9 +645,17 @@ static bool reinit_decoder(struct priv *p, bool reset)
 
     for (int n = 0; n < list->num_entries; n++) {
         struct mp_decoder_entry *sel = &list->entries[n];
+        if (software_audio && !ad_lavc_is_software_decoder(sel->decoder))
+            continue;
+        if ((mediacodec_name || mediacodec_mode) &&
+            !mp_decoder_supports_mediacodec_name(sel->decoder))
+            continue;
         MP_VERBOSE(p, "Opening decoder %s\n", sel->decoder);
 
-        p->decoder = driver->create(p->decf, p->codec, sel->decoder);
+        p->decoder = mediacodec_name || mediacodec_mode
+            ? ad_lavc_create_mediacodec(p->decf, p->codec, sel->decoder,
+                                       mediacodec_name, mediacodec_mode)
+            : driver->create(p->decf, p->codec, sel->decoder);
         if (p->decoder) {
             p->using_raw = driver == &ad_passthrough;
             p->using_spdif = driver == &ad_spdif || p->using_raw;
@@ -608,6 +672,12 @@ static bool reinit_decoder(struct priv *p, bool reset)
 
         MP_WARN(p, "Decoder init failed for %s\n", sel->decoder);
     }
+
+    if (!p->decoder && mediacodec_name)
+        MP_ERR(p, "Could not open MediaCodec audio decoder %s.\n",
+               mediacodec_name);
+    if (!p->decoder && mediacodec_mode)
+        MP_ERR(p, "Could not open a %s MediaCodec audio decoder.\n", mediacodec_mode);
 
     if (!p->decoder && driver == &ad_passthrough) {
         mp_mutex_lock(&p->cache_lock);

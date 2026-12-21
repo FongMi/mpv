@@ -16,13 +16,16 @@ def generate(root, output):
     wrapper = (root / "filters/f_decoder_wrapper.c").read_text(encoding="utf-8")
     header = (root / "filters/f_decoder_wrapper.h").read_text(encoding="utf-8")
     command = (root / "player/command.c").read_text(encoding="utf-8")
+    video = (root / "player/video.c").read_text(encoding="utf-8")
     types = re.search(r"struct hwdec_opts \{.*?\n\};", decoder, re.S)[0]
     types += "\n" + re.search(r"enum dec_ctrl \{.*?\n\};", header, re.S)[0]
 
     source = function(decoder, "update_hwdec_options")
+    source += function(decoder, "video_decoder_allowed")
     source += function(decoder, "handle_err")
     source += function(decoder, "control")
     source += function(wrapper, "mp_decoder_wrapper_control")
+    source += function(video, "retry_failed_video_decoder")
     callback = function(command, "mp_option_run_callback")
     # Keep the actual callback's policy, output and decoder update ordering.
     # Unrelated option handlers before/after this contiguous block are omitted.

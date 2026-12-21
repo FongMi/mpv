@@ -142,6 +142,23 @@ extern const struct mp_decoder_fns ad_spdif;
 extern const struct mp_decoder_fns ad_passthrough;
 extern const struct mp_decoder_fns ad_dsd;
 
+bool ad_lavc_is_software_decoder(const char *decoder);
+enum mp_decoder_mode {
+    MP_DECODER_MODE_AUTO,
+    MP_DECODER_MODE_HARDWARE,
+    MP_DECODER_MODE_SOFTWARE,
+    MP_DECODER_MODE_FFMPEG,
+};
+
+struct mp_decoder *ad_lavc_create_mediacodec(struct mp_filter *parent,
+                                            struct mp_codec_params *codec,
+                                            const char *decoder,
+                                            const char *name,
+                                            const char *mode);
+bool mp_decoder_supports_mediacodec_name(const char *decoder);
+const char *mp_get_mediacodec_name(char **names, const char *codec);
+const char *mp_get_mediacodec_mode(int mode);
+
 // Convenience wrapper for lavc based decoders. Treat lavc_state as private;
 // init to all-0 on init and resets.
 struct lavc_state {

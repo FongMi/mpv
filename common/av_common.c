@@ -507,6 +507,18 @@ void mp_free_av_packet(AVPacket **pkt)
     av_packet_free(pkt);
 }
 
+void mp_codec_component_from_av(AVCodecContext *avctx, struct mp_codec_params *c)
+{
+    uint8_t *name = NULL;
+    if (av_opt_get(avctx, "codec_component", AV_OPT_SEARCH_CHILDREN, &name) >= 0 &&
+        name && name[0]) {
+        c->decoder_component = talloc_strdup(c, (const char *)name);
+    } else {
+        c->decoder_component = NULL;
+    }
+    av_free(name);
+}
+
 void mp_codec_info_from_av(const AVCodecContext *avctx, struct mp_codec_params *c)
 {
     c->codec_profile = av_get_profile_name(avctx->codec, avctx->profile);

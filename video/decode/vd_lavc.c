@@ -140,6 +140,9 @@ struct vd_lavc_params {
     bool apply_cropping;
     bool check_hw_profile;
     char **avopts;
+    char **mediacodec_names;
+    int mediacodec_mode;
+    bool software_only;
     int dr;
 };
 
@@ -169,6 +172,11 @@ const struct m_sub_options vd_lavc_conf = {
         {"vd-lavc-assume-old-x264", OPT_BOOL(old_x264)},
         {"vd-lavc-check-hw-profile", OPT_BOOL(check_hw_profile)},
         {"vd-lavc-o", OPT_KEYVALUELIST(avopts)},
+        {"vd-mediacodec", OPT_KEYVALUELIST(mediacodec_names)},
+        {"vd-mediacodec-mode", OPT_CHOICE(mediacodec_mode,
+            {"auto", MP_DECODER_MODE_AUTO}, {"hardware", MP_DECODER_MODE_HARDWARE},
+            {"software", MP_DECODER_MODE_SOFTWARE})},
+        {"video-software-only", OPT_BOOL(software_only)},
         {"vd-lavc-dr", OPT_CHOICE(dr,
             {"auto", -1}, {"no", 0}, {"yes", 1})},
         {"vd-apply-cropping", OPT_BOOL(apply_cropping)},
@@ -542,11 +550,25 @@ static void add_all_hwdec_methods(struct hwdec_info **infos, int *num_infos)
     qsort(*infos, *num_infos, sizeof(struct hwdec_info), hwdec_compare);
 }
 
+bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
+                                     const void *opt)
+{
+    return opt == &opts->hwdec_opts->hwdec_api ||
+           opt == &opts->vd_lavc_params->mediacodec_names ||
+           opt == &opts->vd_lavc_params->mediacodec_mode ||
+           (HAVE_ANDROID && opt == &opts->vd_lavc_params->software_only);
+}
+
+bool vd_lavc_mediacodec_software_requested(const struct MPOpts *opts)
+{
+    return opts->vd_lavc_params->mediacodec_mode == MP_DECODER_MODE_SOFTWARE;
+}
+
 bool vd_lavc_hwdec_api_preferred(const struct MPOpts *opts, const char *api,
                                  const char *codec)
 {
-    if (!api || !hwdec_codec_allowed_by_options(
-                    opts->hwdec_opts->hwdec_codecs, codec))
+    if (!api || opts->vd_lavc_params->software_only ||
+        !hwdec_codec_allowed_by_options(opts->hwdec_opts->hwdec_codecs, codec))
         return false;
 
     struct hwdec_info *hwdecs = NULL;
@@ -663,6 +685,20 @@ static bool update_hwdec_options(vd_ffmpeg_ctx *ctx)
     return fallback_changed && !other_changed;
 }
 
+static const char *get_mediacodec_name(vd_ffmpeg_ctx *ctx)
+{
+    if (ctx->opts->software_only || ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ||
+        ctx->opts->mediacodec_mode != MP_DECODER_MODE_AUTO)
+        return NULL;
+    return mp_get_mediacodec_name(ctx->opts->mediacodec_names, ctx->codec->codec);
+}
+
+static const char *get_mediacodec_mode(vd_ffmpeg_ctx *ctx)
+{
+    return ctx->opts->software_only ? NULL :
+           mp_get_mediacodec_mode(ctx->opts->mediacodec_mode);
+}
+
 // Select if and which hwdec to use. Also makes sure to get the decode device.
 static void select_and_set_hwdec(struct mp_filter *vd)
 {
@@ -672,12 +708,21 @@ static void select_and_set_hwdec(struct mp_filter *vd)
         ctx->vo && (ctx->vo->driver->caps & VO_CAP_MEDIACODEC_DIRECT);
 
     update_hwdec_options(ctx);
+    m_config_cache_update(ctx->opts_cache);
+    const char *mediacodec_name = get_mediacodec_name(ctx);
+    const char *mediacodec_mode = get_mediacodec_mode(ctx);
+    bool require_mediacodec = mediacodec_name || mediacodec_mode;
 
     struct hwdec_info *hwdecs = NULL;
     int num_hwdecs = 0;
-    add_all_hwdec_methods(&hwdecs, &num_hwdecs);
-
-    char **hwdec_api = ctx->hwdec_opts->hwdec_api;
+    // The safe autoprobe list excludes non-copying MediaCodec.
+    char *mediacodec_apis[] = {"auto-unsafe", NULL};
+    char **hwdec_api = require_mediacodec ? mediacodec_apis :
+                                      ctx->hwdec_opts->hwdec_api;
+    if (ctx->opts->software_only)
+        hwdec_api = NULL;
+    if (hwdec_api)
+        add_all_hwdec_methods(&hwdecs, &num_hwdecs);
     for (int i = 0; hwdec_api && hwdec_api[i]; i++) {
         bstr opt = bstr0(hwdec_api[i]);
         struct hwdec_request request = parse_hwdec_request(opt);
@@ -685,7 +730,7 @@ static void select_and_set_hwdec(struct mp_filter *vd)
         if (!request.enabled) {
             MP_VERBOSE(vd, "No hardware decoding requested.\n");
             break;
-        } else if (!hwdec_codec_allowed(vd, codec)) {
+        } else if (!require_mediacodec && !hwdec_codec_allowed(vd, codec)) {
             MP_VERBOSE(vd, "Not trying to use hardware decoding: codec %s is not "
                     "on whitelist.\n", codec);
             break;
@@ -733,6 +778,10 @@ static void select_and_set_hwdec(struct mp_filter *vd)
 
                 const char *hw_codec = mp_codec_from_av_codec_id(hwdec->codec->id);
                 if (!hw_codec || strcmp(hw_codec, codec) != 0)
+                    continue;
+
+                if (require_mediacodec &&
+                    !mp_decoder_supports_mediacodec_name(hwdec->codec->name))
                     continue;
 
                 if (request.safe && !(hwdec->flags & HWDEC_FLAG_WHITELIST))
@@ -815,14 +864,22 @@ static void select_and_set_hwdec(struct mp_filter *vd)
     } else {
         // If software fallback is disabled and we get here, all hwdec must
         // have failed. Tell the ctx to always force an eof.
-        if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
+        if (mediacodec_name) {
+            MP_ERR(vd, "Could not open MediaCodec video decoder %s.\n",
+                   mediacodec_name);
+            ctx->force_eof = true;
+        } else if (mediacodec_mode) {
+            MP_ERR(vd, "Could not open a %s MediaCodec video decoder.\n", mediacodec_mode);
+            ctx->force_eof = true;
+        } else if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
             MP_ERR(vd, "Profile 7 FEL %s requires a Vulkan MediaCodec surface.\n",
                    ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "EL" : "BL");
             ctx->force_eof = true;
         } else if (direct_mediacodec) {
             MP_WARN(ctx, "Direct MediaCodec output requires hardware decoding.\n");
             ctx->force_eof = true;
-        } else if (ctx->hwdec_opts->software_fallback == INT_MAX) {
+        } else if (!ctx->opts->software_only &&
+                   ctx->hwdec_opts->software_fallback == INT_MAX) {
             MP_WARN(ctx, "Software decoding fallback is disabled.\n");
             ctx->force_eof = true;
         } else {
@@ -906,13 +963,18 @@ static void reinit(struct mp_filter *vd)
     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
 }
 
+static bool video_decoder_allowed(const AVCodec *codec, bool software_only)
+{
+    return codec &&
+           (!software_only ||
+            !(codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)));
+}
+
 static void init_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
     struct vd_lavc_params *lavc_param = ctx->opts;
     struct mp_codec_params *c = ctx->codec;
-
-    m_config_cache_update(ctx->opts_cache);
 
     mp_assert(!ctx->avctx);
 
@@ -923,7 +985,7 @@ static void init_avctx(struct mp_filter *vd)
     } else {
         lavc_codec = avcodec_find_decoder_by_name(ctx->decoder);
     }
-    if (!lavc_codec)
+    if (!video_decoder_allowed(lavc_codec, lavc_param->software_only))
         return;
 
     const AVCodecDescriptor *desc = avcodec_descriptor_get(lavc_codec->id);
@@ -1046,6 +1108,16 @@ static void init_avctx(struct mp_filter *vd)
     bool gpu_dovi_mapping = supports_gpu_dovi_mapping(ctx);
     set_decoder_avopts(vd->log, avctx, lavc_param->avopts,
                        native_dovi_sink, gpu_dovi_mapping);
+    const char *mediacodec_name = get_mediacodec_name(ctx);
+    if (mediacodec_name &&
+        av_opt_set(avctx, "codec_name", mediacodec_name, AV_OPT_SEARCH_CHILDREN) < 0)
+        goto error;
+    const char *mediacodec_mode = get_mediacodec_mode(ctx);
+    if (mediacodec_mode &&
+        av_opt_set(avctx, "codec_mode", mediacodec_mode, AV_OPT_SEARCH_CHILDREN) < 0) {
+        MP_ERR(vd, "FFmpeg lacks MediaCodec decoder class selection.\n");
+        goto error;
+    }
     if (ctx->hwdec_role != HWDEC_ROLE_DEFAULT) {
         const char *layer = ctx->hwdec_role == HWDEC_ROLE_DOVI_EL ? "el" : "bl";
         if (av_opt_set(avctx, "dovi_fel_layer", layer, AV_OPT_SEARCH_CHILDREN) < 0) {
@@ -1074,6 +1146,7 @@ static void init_avctx(struct mp_filter *vd)
     /* open it */
     if (avcodec_open2(avctx, lavc_codec, NULL) < 0)
         goto error;
+    mp_codec_component_from_av(avctx, c);
 
     // Sometimes, the first packet contains information required for correct
     // decoding of the rest of the stream. The only currently known case is the
@@ -1134,6 +1207,7 @@ static void flush_all(struct mp_filter *vd)
 static void uninit_avctx(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
+    ctx->codec->decoder_component = NULL;
 
     // Release retained frames before closing. avcodec_free_context() closes the
     // decoder, so flushing it first is redundant and can touch a dead Surface.

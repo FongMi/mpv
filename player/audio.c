@@ -582,6 +582,30 @@ void reinit_audio_chain(struct MPContext *mpctx)
     reinit_audio_chain_src(mpctx, track);
 }
 
+void reinit_audio_decoder_policy(struct MPContext *mpctx)
+{
+    struct ao_chain *ao_c = mpctx->ao_chain;
+    // Complex filters own their inputs, and encoding cannot reopen its AO.
+    if (mpctx->encode_lavc_ctx || (ao_c && !ao_c->track))
+        return;
+
+    if (ao_c) {
+        uninit_audio_chain(mpctx);
+        uninit_audio_out(mpctx);
+        reinit_audio_chain(mpctx);
+        return;
+    }
+
+    int aid = mpctx->opts->stream_id[0][STREAM_AUDIO];
+    if (!mpctx->playback_initialized || mpctx->current_track[0][STREAM_AUDIO] ||
+        aid < 0)
+        return;
+
+    struct track *track = mp_track_by_tid(mpctx, STREAM_AUDIO, aid);
+    if (track)
+        mp_switch_track(mpctx, STREAM_AUDIO, track, 0);
+}
+
 static const struct mp_filter_info ao_filter = {
     .name = "ao",
     .process = ao_process,
