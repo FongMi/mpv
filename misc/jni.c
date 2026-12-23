@@ -31,6 +31,7 @@
 
 enum android_video_profile {
     ANDROID_HEVC_MAIN10 = 0x02,
+    ANDROID_HEVC_MAIN10_HDR10PLUS = 0x2000,
     ANDROID_DVHE_DTB = 0x80,
     ANDROID_DVHE_ST = 0x100,
 };
@@ -148,8 +149,10 @@ static bool jni_video_format_supported(JNIEnv *env, jclass format_class,
 }
 
 int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
-                                double fps)
+                                double fps, bool probe_hdr10plus, char **hdr10plus_name)
 {
+    if (hdr10plus_name)
+        *hdr10plus_name = NULL;
     if (width <= 0 || height <= 0)
         return 0;
 
@@ -215,13 +218,15 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
         goto done;
 
     jint codec_count = (*env)->CallStaticIntMethod(env, list_class, count);
-    const int hevc_formats = MP_ANDROID_HEVC_MAIN10 |
-                            (hardware ? MP_ANDROID_FEL_MAIN10 : 0);
-    const int all_formats =
+    if (probe_hdr10plus && !hardware)
+        goto done;
+
+    const int hevc_formats = probe_hdr10plus ? MP_ANDROID_HEVC_HDR10PLUS :
+        MP_ANDROID_HEVC_MAIN10 | (hardware ? MP_ANDROID_FEL_MAIN10 : 0);
+    const int all_formats = probe_hdr10plus ? hevc_formats :
         MP_ANDROID_DOVI_P7 | MP_ANDROID_DOVI_P81 | hevc_formats;
-    // Match FFmpeg's ff_AMediaCodecList_getCodecNameByType selection order.
-    // It selects the first decoder advertising each MIME/profile pair.
-    // Later decoders cannot rescue a format the selected decoder cannot handle.
+    // Match FFmpeg's default selection order for Dolby Vision and Main 10.
+    // HDR10+ instead selects a hardware component by name.
     int selected = 0;
     for (jint i = 0; i < codec_count && selected != all_formats; i++) {
         if ((*env)->PushLocalFrame(env, 16) < 0) {
@@ -271,7 +276,7 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
             goto next_codec;
         }
         bool canonical_dovi = false;
-        for (jsize j = 0; j < (*env)->GetArrayLength(env, codec_types); j++) {
+        for (jsize j = 0; !probe_hdr10plus && j < (*env)->GetArrayLength(env, codec_types); j++) {
             jstring type = (*env)->GetObjectArrayElement(env, codec_types, j);
             if (!type) {
                 query_failed = true;
@@ -302,7 +307,8 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
                 query_failed = true;
                 goto next_codec;
             }
-            bool dovi = jni_dovi_mime_matches(value, mime, canonical_dovi);
+            bool dovi = !probe_hdr10plus &&
+                        jni_dovi_mime_matches(value, mime, canonical_dovi);
             bool hevc = !strcasecmp(mime, "video/hevc");
             (*env)->ReleaseStringUTFChars(env, type, mime);
             if ((dovi && (selected & (MP_ANDROID_DOVI_P7 |
@@ -323,6 +329,7 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
                 }
                 bool no_profiles = !(*env)->GetArrayLength(env, levels);
                 bool p7 = no_profiles, p81 = no_profiles, main10 = no_profiles;
+                bool hdr10plus = false;
                 for (jsize k = 0; k < (*env)->GetArrayLength(env, levels); k++) {
                     jobject level = (*env)->GetObjectArrayElement(env, levels, k);
                     if (!level) {
@@ -335,6 +342,7 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
                     p7 |= profile == ANDROID_DVHE_DTB;
                     p81 |= profile == ANDROID_DVHE_ST;
                     main10 |= profile == ANDROID_HEVC_MAIN10;
+                    hdr10plus |= profile == ANDROID_HEVC_MAIN10_HDR10PLUS;
                     (*env)->DeleteLocalRef(env, level);
                 }
                 if (mp_jni_exception_check(env, 1, log) < 0) {
@@ -362,9 +370,20 @@ int mp_jni_dovi_decoder_support(struct mp_log *log, int width, int height,
                             width, height, fps, sdk, log))
                             supported |= MP_ANDROID_DOVI_P81;
                     }
+                } else if (caps && probe_hdr10plus) {
+                    if (accelerated && hdr10plus &&
+                        jni_video_format_supported(env, format_class, create,
+                            set_int, set_float, supports, caps, type,
+                            ANDROID_HEVC_MAIN10_HDR10PLUS, width, height, fps, sdk, log))
+                    {
+                        selected |= MP_ANDROID_HEVC_HDR10PLUS;
+                        supported |= MP_ANDROID_HEVC_HDR10PLUS;
+                        if (hdr10plus_name)
+                            *hdr10plus_name = talloc_strdup(NULL, value);
+                        goto next_codec;
+                    }
                 } else if (caps && hevc && main10) {
-                    // FFmpeg's FEL search skips codecs without hardware
-                    // acceleration or an explicitly advertised Main 10 profile.
+                    // FFmpeg's FEL search requires explicit hardware Main 10.
                     int matches = MP_ANDROID_HEVC_MAIN10;
                     if (hardware && accelerated && !no_profiles)
                         matches |= MP_ANDROID_FEL_MAIN10;
@@ -400,8 +419,11 @@ done:
     error = mp_jni_exception_check(env, 1, log);
     if (query_failed && error == 0)
         mp_warn(log, "Failed to inspect Android MediaCodec capabilities.\n");
-    if (query_failed || error < 0)
+    if (query_failed || error < 0) {
+        if (hdr10plus_name)
+            TA_FREEP(hdr10plus_name);
         supported = 0;
+    }
     (*env)->PopLocalFrame(env, NULL);
     return supported;
 }

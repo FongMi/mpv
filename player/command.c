@@ -2261,6 +2261,13 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
     struct mp_codec_params p =
         track->stream ? *track->stream->codec : (struct mp_codec_params){0};
 
+    if (p.dv_hdr10plus_conversion && track->dec) {
+        enum vd_hdr10plus_state state;
+        if (mp_decoder_wrapper_control(track->dec, VDCTRL_GET_HDR10PLUS_STATE,
+                                       &state) == CONTROL_OK)
+            p.dv_hdr10plus_conversion = state == VD_HDR10PLUS_SYNTHESIZING;
+    }
+
     bool has_rg = track->stream && track->stream->codec->replaygain_data;
     struct replaygain_data rg = has_rg ? *track->stream->codec->replaygain_data
                                        : (struct replaygain_data){0};
@@ -2372,6 +2379,9 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
                         .unavailable = !p.source_dv_profile},
         {"source-dolby-vision-level", SUB_PROP_INT(p.source_dv_level),
                         .unavailable = !p.source_dv_profile},
+        {"dolby-vision-hdr10plus-conversion",
+                        SUB_PROP_BOOL(p.dv_hdr10plus_conversion),
+                        .unavailable = !p.dv_hdr10plus_conversion},
         {"metadata", SUB_PROP_KEYVALUE_LIST(tag_list),
                         .unavailable = !tags->num_keys},
         {0}

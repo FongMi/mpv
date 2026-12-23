@@ -195,6 +195,7 @@ struct mp_codec_params {
     bool dovi_p7_no_mediacodec_copy;
     bool dv_el_present;        // BL and EL interleaved in this stream (Profile 7)
     bool dv_p7_hdr10_fallback; // Profile 7 filtered to its HDR10 base layer
+    bool dv_hdr10plus_conversion; // HDR10+ synthesis enabled for this track
 
     // STREAM_VIDEO + STREAM_AUDIO
     int bits_per_coded_sample;
@@ -215,6 +216,14 @@ static inline uint8_t mp_codec_params_source_dv_profile(
     return codec && codec->source_dv_profile
         ? codec->source_dv_profile
         : codec ? codec->dv_profile : 0;
+}
+
+// For HDR10+ conversion, the demuxer consumes the EL without a second decoder.
+static inline struct sh_stream *sh_stream_decoder_dependent_sibling(struct sh_stream *bl)
+{
+    if (bl && bl->codec && bl->codec->dv_hdr10plus_conversion)
+        return NULL;
+    return sh_stream_dependent_sibling(bl);
 }
 
 #endif /* MPLAYER_STHEADER_H */

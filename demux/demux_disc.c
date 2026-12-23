@@ -550,6 +550,7 @@ static void sync_streams(struct demuxer *demuxer)
                 (next->try_android_dovi_fel != cur->try_android_dovi_fel ||
                  next->prefer_android_dovi_p7 != cur->prefer_android_dovi_p7 ||
                  next->dv_p7_hdr10_fallback != cur->dv_p7_hdr10_fallback ||
+                 next->dv_hdr10plus_conversion != cur->dv_hdr10plus_conversion ||
                  next->dv_profile != cur->dv_profile ||
                  next->source_dv_profile != cur->source_dv_profile);
             if (next->codec && cur->codec &&

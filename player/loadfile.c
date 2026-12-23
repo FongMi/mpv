@@ -1930,7 +1930,7 @@ bool track_uses_dovi_p7_hdr10_fallback(struct track *track)
     bool per_stream_fallback =
         (codec && codec->dv_p7_hdr10_fallback) ||
         (el && el->codec && el->codec->dv_p7_hdr10_fallback);
-    return is_p7 && track->demuxer &&
+    return is_p7 && track->demuxer && !(codec && codec->dv_hdr10plus_conversion) &&
            (per_stream_fallback ||
             track->demuxer->opts->dovi_profile7_mode ==
                 DEMUX_DOVI_PROFILE7_HDR10);
@@ -1943,6 +1943,8 @@ bool track_requires_android_dovi_fel(struct MPContext *mpctx,
     if (!track || !track->stream || !track->stream->codec)
         return false;
     const struct mp_codec_params *codec = track->stream->codec;
+    if (codec->dv_hdr10plus_conversion)
+        return false;
     int mode = mpctx->opts->vo->android_dovi_fel;
     if (mode == ANDROID_DOVI_FEL_AUTO)
         return codec->try_android_dovi_fel &&
@@ -1969,7 +1971,8 @@ void update_vo_chain_el_state(struct MPContext *mpctx)
     struct track *track = mpctx->current_track[0][STREAM_VIDEO];
     struct sh_stream *el =
         track ? sh_stream_dependent_sibling(track->stream) : NULL;
-    bool use_el = el && !track_uses_dovi_p7_hdr10_fallback(track) &&
+    bool use_el = el && sh_stream_decoder_dependent_sibling(track->stream) &&
+                  !track_uses_dovi_p7_hdr10_fallback(track) &&
                   !is_android_direct_output_active(mpctx);
 #if HAVE_ANDROID
     // Only the dual MediaCodec path has an independent EL output surface.

@@ -219,6 +219,7 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
     bool require_fel = track_requires_android_dovi_fel(mpctx, track);
     if (!track->stream)
         goto err_out;
+    struct sh_stream *el = sh_stream_decoder_dependent_sibling(track->stream);
 
     struct mp_filter *parent = mpctx->filter_root;
 
@@ -235,7 +236,7 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
         bool auto_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO;
         if (!track->vo_c || !track->demuxer ||
             strcmp(track->vo_c->vo->driver->name, "gpu-next") != 0 ||
-            !sh_stream_dependent_sibling(track->stream) ||
+            !el ||
             (!auto_fel && track->demuxer->opts->dovi_profile7_mode !=
                 DEMUX_DOVI_PROFILE7_PRESERVE) ||
             (!auto_fel && mpctx->opts->vo->android_dolby_vision_output !=
@@ -260,7 +261,11 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
     if (!track->dec)
         goto err_out;
 
-    if (!require_fel && sh_stream_dependent_sibling(track->stream))
+    if (track->stream->codec->dv_hdr10plus_conversion &&
+        !track->demuxer->seekable)
+        mp_decoder_wrapper_set_hdr10plus_authored_only(track->dec);
+
+    if (!require_fel && el)
         mp_decoder_wrapper_set_extra_hw_frames(track->dec, MP_ENHANCEMENT_PAIR_QUEUE_MAX);
 
     if (!mp_decoder_wrapper_reinit(track->dec))
@@ -1128,6 +1133,30 @@ static bool check_for_forced_eof(struct MPContext *mpctx)
     return forced_eof;
 }
 
+static bool recover_hdr10plus_conversion(struct MPContext *mpctx, struct track *track)
+{
+    struct mp_decoder_wrapper *dec = track->dec;
+    double pts = get_current_time(mpctx);
+    if (pts == MP_NOPTS_VALUE)
+        pts = get_start_time(mpctx, mpctx->play_dir);
+
+    // The demux cache holds the original BL and RPU, so an exact seek can
+    // preroll with a fresh decoder without any synthesized metadata.
+    mp_decoder_wrapper_suspend(dec);
+    bool recovered = mp_seek(mpctx, (struct seek_params){
+        .type = MPSEEK_ABSOLUTE,
+        .amount = pts,
+        .exact = MPSEEK_EXACT,
+    }) && mp_decoder_wrapper_control(dec, VDCTRL_FALLBACK_HDR10PLUS, NULL) == CONTROL_OK;
+    mp_decoder_wrapper_resume(dec);
+    if (recovered) {
+        MP_VERBOSE(mpctx, "Resuming the HDR10 base layer at %.3f.\n", pts);
+        mp_notify_property(mpctx, "track-list");
+        mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
+    }
+    return recovered;
+}
+
 static bool fallback_from_android_direct_output(struct MPContext *mpctx,
                                                 struct track *track)
 {
@@ -1719,6 +1748,16 @@ void write_video(struct MPContext *mpctx)
     vo_c->dovi_fel_wait_deadline = 0;
 
     if (r == VD_EOF) {
+        enum vd_hdr10plus_state hdr10plus_state;
+        if (track && track->dec && track->stream->codec->dv_hdr10plus_conversion &&
+            mp_decoder_wrapper_control(track->dec, VDCTRL_GET_HDR10PLUS_STATE,
+                                       &hdr10plus_state) == CONTROL_OK &&
+            hdr10plus_state == VD_HDR10PLUS_FAILED)
+        {
+            if (recover_hdr10plus_conversion(mpctx, track))
+                return;
+            goto error;
+        }
         if (vo_c->filter->failed_dovi_fel) {
             fel_failure = mp_output_chain_get_dovi_fel_failure(vo_c->filter);
             goto error;

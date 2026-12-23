@@ -20,10 +20,19 @@
 #include <stdbool.h>
 
 struct MPOpts;
+struct mp_codec_params;
+struct mp_decoder;
+struct mp_filter;
+
+struct mp_decoder *vd_lavc_create(struct mp_filter *parent,
+                                  struct mp_codec_params *codec, const char *decoder,
+                                  bool hdr10plus_authored_only);
 
 bool vd_lavc_hwdec_selection_changed(const struct MPOpts *opts,
                                      const void *opt);
 bool vd_lavc_mediacodec_software_requested(const struct MPOpts *opts);
+bool vd_lavc_default_mediacodec_requested(const struct MPOpts *opts,
+                                         const char *codec);
 
 // Whether the ordered --hwdec list prefers a direct method from this API.
 // This follows selection order without probing device availability.

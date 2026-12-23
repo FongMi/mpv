@@ -3859,6 +3859,10 @@ Property list
         Dolby Vision profile and level before bitstream conversion. These are
         only available when they differ from the decoder input.
 
+    ``track-list/N/dolby-vision-hdr10plus-conversion``
+        Available and true when Dolby Vision to HDR10+ synthesis is enabled
+        for this track. This property does not indicate display output.
+
     ``track-list/N/metadata``,
         Works like the ``metadata`` property, but it accesses metadata that is
         set per track/stream instead of global values for the entire file.

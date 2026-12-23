@@ -54,6 +54,7 @@
 
 #include "f_async_queue.h"
 #include "f_decoder_wrapper.h"
+#include "video/decode/vd_lavc.h"
 #include "f_demux_in.h"
 #include "f_lavfi.h"
 #include "filter_internal.h"
@@ -188,6 +189,7 @@ struct priv {
 
     struct mp_codec_params *codec;
     struct mp_decoder *decoder;
+    bool hdr10plus_authored_only;
 
     // Demuxer output.
     struct mp_pin *demux;
@@ -652,10 +654,15 @@ static bool reinit_decoder(struct priv *p, bool reset)
             continue;
         MP_VERBOSE(p, "Opening decoder %s\n", sel->decoder);
 
-        p->decoder = mediacodec_name || mediacodec_mode
-            ? ad_lavc_create_mediacodec(p->decf, p->codec, sel->decoder,
-                                       mediacodec_name, mediacodec_mode)
-            : driver->create(p->decf, p->codec, sel->decoder);
+        if (driver == &vd_lavc) {
+            p->decoder = vd_lavc_create(p->decf, p->codec, sel->decoder,
+                                        p->hdr10plus_authored_only);
+        } else if (mediacodec_name || mediacodec_mode) {
+            p->decoder = ad_lavc_create_mediacodec(p->decf, p->codec, sel->decoder,
+                                                  mediacodec_name, mediacodec_mode);
+        } else {
+            p->decoder = driver->create(p->decf, p->codec, sel->decoder);
+        }
         if (p->decoder) {
             p->using_raw = driver == &ad_passthrough;
             p->using_spdif = driver == &ad_spdif || p->using_raw;
@@ -712,6 +719,14 @@ static bool decoder_wrapper_reinit(struct mp_decoder_wrapper *d)
 {
     struct priv *p = d->f->priv;
     return reinit_decoder(p, true);
+}
+
+void mp_decoder_wrapper_set_hdr10plus_authored_only(struct mp_decoder_wrapper *d)
+{
+    struct priv *p = d->f->priv;
+    thread_lock(p);
+    p->hdr10plus_authored_only = true;
+    thread_unlock(p);
 }
 
 bool mp_decoder_wrapper_reinit(struct mp_decoder_wrapper *d)

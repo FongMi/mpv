@@ -22,6 +22,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/dovi_meta.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 
 #include "common/av_common.h"
@@ -31,10 +32,15 @@
 #include "demux/packet.h"
 #include "demux/packet_pool.h"
 #include "demux/stheader.h"
+#include "dovi_packet_pair.h"
 #include "dovi_split.h"
 #include "mpv_talloc.h"
 #if HAVE_ANDROID
 #include "misc/jni.h"
+#include "options/m_config.h"
+#include "options/m_option.h"
+#include "options/options.h"
+#include "video/decode/vd_lavc.h"
 #endif
 
 enum dovi_filter_mode {
@@ -49,6 +55,10 @@ struct mp_dovi_split {
     struct sh_stream *el;
     AVBSFContext *bsf;
     AVPacket *staging;
+    struct sh_stream *layered_el;
+    AVBSFContext *rpu_bsf;
+    struct mp_dovi_packet_pair pair;
+    int base_nal_length_size;
     enum dovi_filter_mode mode;
 };
 
@@ -57,6 +67,24 @@ static void mp_dovi_split_destructor(void *p)
     struct mp_dovi_split *s = p;
     av_packet_free(&s->staging);
     av_bsf_free(&s->bsf);
+    av_bsf_free(&s->rpu_bsf);
+    mp_dovi_packet_pair_reset(&s->pair);
+}
+
+static int set_layered_dovi_config(AVCodecParameters *par, int level)
+{
+    AVPacketSideData *sd = av_packet_side_data_new(
+        &par->coded_side_data, &par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF,
+        sizeof(AVDOVIDecoderConfigurationRecord), 0);
+    if (!sd)
+        return AVERROR(ENOMEM);
+
+    AVDOVIDecoderConfigurationRecord *cfg = (void *)sd->data;
+    *cfg = (AVDOVIDecoderConfigurationRecord) {
+        .dv_version_major = 1, .dv_profile = 7, .dv_level = level,
+        .rpu_present_flag = 1, .bl_present_flag = 1,
+    };
+    return 0;
 }
 
 static int init_bsf(struct mp_dovi_split *s, const char *name,
@@ -227,7 +255,7 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
     int width = par && par->width > 0 ? par->width : codec->disp_w;
     int height = par && par->height > 0 ? par->height : codec->disp_h;
     int support = mp_jni_dovi_decoder_support(demuxer->log, width, height,
-                                              codec->fps);
+                                              codec->fps, false, NULL);
     if (hdr10_hardware_supported)
         *hdr10_hardware_supported = support & MP_ANDROID_HEVC_MAIN10;
     MP_VERBOSE(demuxer, "Dolby Vision Profile 7: %dx%d at %.3f fps, "
@@ -256,8 +284,78 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
     return auto_hdr10 ? DEMUX_DOVI_PROFILE7_HDR10 : DEMUX_DOVI_PROFILE7_PRESERVE;
 }
 
+static bool supports_hdr10plus_conversion(void)
+{
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("dovi_rpu");
+    AVBSFContext *bsf = NULL;
+    if (!filter || av_bsf_alloc(filter, &bsf) < 0)
+        return false;
+    bool supported = av_opt_find(bsf->priv_data, "recoverable", "hdr10plus_mode", 0, 0);
+    av_bsf_free(&bsf);
+    return supported;
+}
+
+static void use_hdr10plus_base_layer(struct sh_stream *bl)
+{
+    struct mp_codec_params *codec = bl->codec;
+    codec->source_dv_profile = mp_codec_params_source_dv_profile(codec);
+    if (!codec->source_dv_level)
+        codec->source_dv_level = codec->dv_level;
+    codec->dovi = false;
+    codec->dv_profile = 0;
+    codec->dv_level = 0;
+    codec->dv_el_present = false;
+    codec->dv_p7_hdr10_fallback = false;
+    // Keep the original packets and codec parameters for preroll on recovery.
+    codec->dv_hdr10plus_conversion = true;
+}
+
+static bool can_convert_to_hdr10plus(
+    struct demuxer *demuxer, struct mp_codec_params *codec,
+    const AVDOVIDecoderConfigurationRecord *dovi,
+    enum demux_dovi_profile7_mode base_mode)
+{
+    const AVCodecParameters *par = codec->lav_codecpar;
+    if (!demuxer->opts->dovi_hdr10plus || !dovi || !dovi->bl_present_flag ||
+        !dovi->rpu_present_flag || par->color_trc != AVCOL_TRC_SMPTE2084)
+        return false;
+
+    // The opt-in only upgrades a route that already uses the PQ base layer.
+    bool p7 = dovi->dv_profile == 7 && base_mode == DEMUX_DOVI_PROFILE7_HDR10;
+    bool p81 = dovi->dv_profile == 8 && dovi->dv_bl_signal_compatibility_id == 1 &&
+        (demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_HDR10 ||
+         demuxer->opts->dovi_profile7_mode == DEMUX_DOVI_PROFILE7_AUTO_HDR10);
+    if ((!p7 && !p81) || !supports_hdr10plus_conversion())
+        return false;
+
+#if HAVE_ANDROID
+    struct MPOpts *opts = mp_get_config_group(NULL, demuxer->global, &mp_opt_root);
+    struct m_obj_settings *vo = opts->vo->video_driver_list;
+    bool force_direct = vo && vo[0].name && !vo[1].name &&
+        !strcmp(vo[0].name, "mediacodec_embed");
+    bool direct = (force_direct || opts->vo->android_prefer_direct_video_output) &&
+        (!p7 || opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_REQUIRE) &&
+        vd_lavc_hwdec_api_preferred(opts, "mediacodec", "hevc") &&
+        vd_lavc_default_mediacodec_requested(opts, "hevc") &&
+        opts->play_dir >= 0 &&
+        !(opts->lavfi_complex && opts->lavfi_complex[0]) &&
+        !(opts->vf_settings && opts->vf_settings[0].name);
+    talloc_free(opts);
+    if (!direct)
+        return false;
+
+    int width = par->width > 0 ? par->width : codec->disp_w;
+    int height = par->height > 0 ? par->height : codec->disp_h;
+    return mp_jni_dovi_decoder_support(demuxer->log, width, height, codec->fps, true, NULL) &
+           MP_ANDROID_HEVC_HDR10PLUS;
+#else
+    return true;
+#endif
+}
+
 struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
-                                           struct sh_stream *bl)
+                                           struct sh_stream *bl,
+                                           bool allow_hdr10plus)
 {
     if (!bl || bl->type != STREAM_VIDEO || !bl->codec ||
         !bl->codec->codec || strcmp(bl->codec->codec, "hevc") != 0)
@@ -282,6 +380,13 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
                     ? "P8.1 conversion" : "HDR10 fallback");
         return NULL;
     }
+    if (allow_hdr10plus &&
+        can_convert_to_hdr10plus(demuxer, bl->codec, dovi, requested))
+    {
+        use_hdr10plus_base_layer(bl);
+        return NULL;
+    }
+
     if (requested == DEMUX_DOVI_PROFILE7_PRESERVE && !bl->codec->dv_el_present)
         return NULL;
 
@@ -304,12 +409,14 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
         if (ret < 0)
             goto fail;
         bl->codec->dv_el_present = false;
-        if (s->mode == DOVI_FILTER_HDR10)
+        if (s->mode == DOVI_FILTER_HDR10 &&
+            mp_codec_params_source_dv_profile(bl->codec) == 7)
             bl->codec->dv_p7_hdr10_fallback = true;
-        if (s->mode == DOVI_FILTER_P81)
+        if (s->mode == DOVI_FILTER_P81) {
             MP_INFO(demuxer, "Dolby Vision Profile 7: converting to Profile 8.1.\n");
-        else
+        } else {
             MP_INFO(demuxer, "Dolby Vision Profile 7: using HDR10 base layer.\n");
+        }
         return s;
     }
 
@@ -365,11 +472,81 @@ fail:
     return NULL;
 }
 
+struct mp_dovi_split *mp_dovi_split_create_layered_hdr10plus(
+    struct demuxer *demuxer, struct sh_stream *bl, struct sh_stream *el,
+    enum demux_dovi_profile7_mode mode)
+{
+    // The format demuxer has already verified the BL and EL relationship.
+    AVDOVIDecoderConfigurationRecord dovi = {
+        .dv_profile = 7, .bl_present_flag = 1, .rpu_present_flag = 1,
+    };
+    if (!bl->codec->lav_codecpar || !el->codec->lav_codecpar ||
+        !can_convert_to_hdr10plus(demuxer, bl->codec, &dovi, mode))
+        return NULL;
+
+    struct mp_dovi_split *s = talloc_zero(demuxer, struct mp_dovi_split);
+    talloc_set_destructor(s, mp_dovi_split_destructor);
+    s->demuxer = demuxer;
+    s->bl = bl;
+    s->layered_el = el;
+    s->staging = av_packet_alloc();
+    int ret = AVERROR(ENOMEM);
+    if (!s->staging)
+        goto fail;
+
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("dovi_split");
+    if (!filter) {
+        ret = AVERROR(ENOENT);
+        goto fail;
+    }
+    ret = av_bsf_alloc(filter, &s->rpu_bsf);
+    if (ret >= 0) {
+        ret = avcodec_parameters_copy(s->rpu_bsf->par_in, el->codec->lav_codecpar);
+    }
+    if (ret >= 0) {
+        ret = av_opt_find(s->rpu_bsf->priv_data, "rpu", "mode", 0, 0)
+            ? av_opt_set(s->rpu_bsf->priv_data, "mode", "rpu", 0)
+            : AVERROR_OPTION_NOT_FOUND;
+    }
+    if (ret >= 0) {
+        s->rpu_bsf->time_base_in = mp_get_codec_timebase(el->codec);
+        ret = av_bsf_init(s->rpu_bsf);
+    }
+    if (ret < 0)
+        goto fail;
+
+    AVCodecParameters *par = bl->codec->lav_codecpar;
+    ret = set_layered_dovi_config(par, bl->codec->source_dv_level);
+    if (ret < 0)
+        goto fail;
+    if (par->extradata_size >= 23 && par->extradata[0] == 1 &&
+        AV_RB24(par->extradata) != 1 && AV_RB32(par->extradata) != 1)
+        s->base_nal_length_size = (par->extradata[21] & 3) + 1;
+
+    use_hdr10plus_base_layer(bl);
+    return s;
+
+fail:
+    MP_VERBOSE(demuxer, "Dolby Vision: paired HDR10+ conversion unavailable: %s.\n",
+               av_err2str(ret));
+    talloc_free(s);
+    return NULL;
+}
+
+struct sh_stream *mp_dovi_split_layered_base(struct mp_dovi_split *s)
+{
+    return s && s->layered_el ? s->bl : NULL;
+}
+
 void mp_dovi_split_reset(struct mp_dovi_split *s)
 {
-    if (!s || !s->bsf)
+    if (!s)
         return;
-    av_bsf_flush(s->bsf);
+    if (s->bsf)
+        av_bsf_flush(s->bsf);
+    if (s->rpu_bsf)
+        av_bsf_flush(s->rpu_bsf);
+    mp_dovi_packet_pair_reset(&s->pair);
 }
 
 struct sh_stream *mp_dovi_split_el_stream(struct mp_dovi_split *s)
@@ -416,33 +593,34 @@ enum dovi_packet_result {
 };
 
 static enum dovi_packet_result filter_packet(struct mp_dovi_split *s,
+                                             AVBSFContext *bsf,
                                              struct demux_packet *src,
                                              int stream,
                                              struct demux_packet **out)
 {
     *out = NULL;
-    if (!s || !s->bsf || !src || !src->buffer || !src->len)
+    if (!bsf || !src || !src->buffer || !src->len)
         return DOVI_PACKET_ERROR;
 
     AVPacket *copy = copy_packet_data(src);
     if (!copy)
         return DOVI_PACKET_ERROR;
 
-    int ret = av_bsf_send_packet(s->bsf, copy);
+    int ret = av_bsf_send_packet(bsf, copy);
     av_packet_free(&copy);
     if (ret < 0) {
         MP_VERBOSE(s->demuxer, "%s: BSF send failed: %s\n",
-                   s->bsf->filter->name, av_err2str(ret));
+                   bsf->filter->name, av_err2str(ret));
         return DOVI_PACKET_ERROR;
     }
 
-    ret = av_bsf_receive_packet(s->bsf, s->staging);
+    ret = av_bsf_receive_packet(bsf, s->staging);
     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return DOVI_PACKET_EMPTY;
     if (ret < 0) {
         MP_VERBOSE(s->demuxer, "%s: BSF receive failed: %s; flushing.\n",
-                   s->bsf->filter->name, av_err2str(ret));
-        av_bsf_flush(s->bsf);
+                   bsf->filter->name, av_err2str(ret));
+        av_bsf_flush(bsf);
         return DOVI_PACKET_ERROR;
     }
 
@@ -470,9 +648,9 @@ bool mp_dovi_split_filter_base(struct mp_dovi_split *s,
 
     struct demux_packet *filtered = NULL;
     enum dovi_packet_result ret =
-        filter_packet(s, *bl_dp, s->bl->index, &filtered);
+        filter_packet(s, s->bsf, *bl_dp, s->bl->index, &filtered);
     if (ret == DOVI_PACKET_ERROR) {
-        MP_ERR(s->demuxer, "Dolby Vision Profile 7: %s filtering failed.\n",
+        MP_ERR(s->demuxer, "Dolby Vision: %s filtering failed.\n",
                s->mode == DOVI_FILTER_P81 ? "P8.1" : "HDR10");
         return false;
     }
@@ -489,6 +667,90 @@ struct demux_packet *mp_dovi_split_dispatch(struct mp_dovi_split *s,
         return NULL;
 
     struct demux_packet *el_dp = NULL;
-    return filter_packet(s, bl_dp, s->el->index, &el_dp) == DOVI_PACKET_READY
+    return filter_packet(s, s->bsf, bl_dp, s->el->index, &el_dp) == DOVI_PACKET_READY
                ? el_dp : NULL;
+}
+
+void mp_dovi_split_queue_layer(struct mp_dovi_split *s, struct demux_packet *dp)
+{
+    if (dp->stream == s->bl->index) {
+        mp_dovi_packet_pair_push(&s->pair, dp, false);
+        return;
+    }
+
+    mp_assert(dp->stream == s->layered_el->index);
+    AVPacket *rpu = copy_packet_data(dp);
+    int ret = rpu ? av_bsf_send_packet(s->rpu_bsf, rpu) : AVERROR(ENOMEM);
+    if (ret >= 0)
+        ret = av_bsf_receive_packet(s->rpu_bsf, rpu);
+    if (ret >= 0) {
+        struct demux_packet *packet = new_demux_packet_from_avpacket(
+            s->demuxer->packet_pool, rpu);
+        if (packet) {
+            demux_packet_copy_attribs(packet, dp);
+            mp_dovi_packet_pair_push(&s->pair, packet, true);
+        }
+    } else if (ret != AVERROR(EAGAIN)) {
+        MP_VERBOSE(s->demuxer, "Dolby Vision enhancement RPU unavailable: %s.\n",
+                   av_err2str(ret));
+        av_bsf_flush(s->rpu_bsf);
+    }
+    av_packet_free(&rpu);
+    free_demux_packet(dp);
+}
+
+static struct demux_packet *append_layer_rpu(struct mp_dovi_split *s,
+                                             struct demux_packet *base,
+                                             struct demux_packet *rpu)
+{
+    // dovi_split emits exactly one RPU in Annex B. A length-prefixed BL
+    // access unit needs the RPU in the same framing as its other NAL units.
+    if (rpu->len <= 4 || AV_RB32(rpu->buffer) != 1)
+        return base;
+    const size_t size = rpu->len - 4;
+    const int prefix = s->base_nal_length_size ? s->base_nal_length_size : 4;
+    if (size > INT_MAX - prefix || base->len > INT_MAX - prefix - size ||
+        (s->base_nal_length_size && prefix < 4 && size >= (1U << (prefix * 8))))
+        return base;
+
+    AVPacket *merged = copy_packet_data(base);
+    if (!merged)
+        return base;
+    const int start = merged->size;
+    int ret = av_grow_packet(merged, prefix + size);
+    if (ret >= 0) {
+        uint8_t *out = merged->data + start;
+        switch (s->base_nal_length_size) {
+        case 0: AV_WB32(out, 1);    break;
+        case 1: AV_WB8 (out, size); break;
+        case 2: AV_WB16(out, size); break;
+        case 3: AV_WB24(out, size); break;
+        case 4: AV_WB32(out, size); break;
+        }
+        memcpy(out + prefix, rpu->buffer + 4, size);
+        struct demux_packet *packet = new_demux_packet_from_avpacket(
+            s->demuxer->packet_pool, merged);
+        if (packet) {
+            demux_packet_copy_attribs(packet, base);
+            packet->stream = base->stream;
+            free_demux_packet(base);
+            base = packet;
+        }
+    }
+    av_packet_free(&merged);
+    return base;
+}
+
+struct demux_packet *mp_dovi_split_read_layered_base(struct mp_dovi_split *s,
+                                                    bool drain)
+{
+    struct demux_packet *base, *rpu;
+    while (mp_dovi_packet_pair_pop(&s->pair, drain, &base, &rpu)) {
+        if (rpu) {
+            base = append_layer_rpu(s, base, rpu);
+            free_demux_packet(rpu);
+        }
+        return base;
+    }
+    return NULL;
 }

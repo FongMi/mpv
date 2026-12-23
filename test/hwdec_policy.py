@@ -19,6 +19,7 @@ def generate(root, output):
     video = (root / "player/video.c").read_text(encoding="utf-8")
     types = re.search(r"struct hwdec_opts \{.*?\n\};", decoder, re.S)[0]
     types += "\n" + re.search(r"enum dec_ctrl \{.*?\n\};", header, re.S)[0]
+    types += "\n" + re.search(r"enum vd_hdr10plus_state \{.*?\n\};", header, re.S)[0]
 
     source = function(decoder, "update_hwdec_options")
     source += function(decoder, "video_decoder_allowed")

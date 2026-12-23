@@ -257,6 +257,7 @@ struct stream_info {
     double highest_pts;
     double ts_offset;
     struct mp_dovi_split *dovi_split;
+    struct mp_dovi_split *dovi_layered_source;
 };
 
 struct avio_cookie {
@@ -300,6 +301,7 @@ typedef struct lavf_priv {
     bool stream_size_known;
 
     struct demux_packet *pending_pkt;
+    bool has_dovi_layered;
 
     AVDictionary *av_opts;
 
@@ -739,7 +741,8 @@ static void select_tracks(struct demuxer *demuxer, int start)
 {
     lavf_priv_t *priv = demuxer->priv;
     for (int n = start; n < priv->num_streams; n++) {
-        struct sh_stream *stream = priv->streams[n]->sh;
+        struct stream_info *info = priv->streams[n];
+        struct sh_stream *stream = info->sh;
         AVStream *st = priv->avfc->streams[n];
         bool selected = stream && demux_stream_is_selected(stream) &&
                         !stream->attached_picture;
@@ -749,7 +752,13 @@ static void select_tracks(struct demuxer *demuxer, int start)
             if (el && demux_stream_is_selected(el))
                 selected = true;
         }
-        st->discard = selected ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        struct sh_stream *base = mp_dovi_split_layered_base(info->dovi_layered_source);
+        if (base)
+            selected = demux_stream_is_selected(base);
+        enum AVDiscard discard = selected ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        if (st->discard != discard && mp_dovi_split_layered_base(info->dovi_split))
+            mp_dovi_split_reset(info->dovi_split);
+        st->discard = discard;
     }
 }
 
@@ -1515,6 +1524,17 @@ static void handle_layered_video_group(demuxer_t *demuxer, AVStreamGroup *stg)
         bl_codec->source_dv_profile = 7;
         bl_codec->source_dv_level = bdmv ? 0 : el_codec->dv_level;
     }
+    if (bl_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
+        el_st->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        struct mp_dovi_split *split =
+            mp_dovi_split_create_layered_hdr10plus(demuxer, bl_sh, el_sh, mode);
+        if (split) {
+            priv->streams[bl_st->index]->dovi_split = split;
+            priv->streams[el_st->index]->dovi_layered_source = split;
+            priv->has_dovi_layered = true;
+            return;
+        }
+    }
     if (mode == DEMUX_DOVI_PROFILE7_P81 ||
         (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
          demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
@@ -1576,6 +1596,9 @@ static void detect_dovi_split_streams(demuxer_t *demuxer)
 {
     lavf_priv_t *priv = demuxer->priv;
     int snapshot_count = priv->num_streams;
+    bool allow_hdr10plus = matches_avinputformat_name(priv, "mov") ||
+                          matches_avinputformat_name(priv, "matroska") ||
+                          matches_avinputformat_name(priv, "mpegts");
     for (int n = 0; n < snapshot_count; n++) {
         struct stream_info *info = priv->streams[n];
         struct sh_stream *sh = info ? info->sh : NULL;
@@ -1583,7 +1606,7 @@ static void detect_dovi_split_streams(demuxer_t *demuxer)
         {
             continue;
         }
-        info->dovi_split = mp_dovi_split_create(demuxer, sh);
+        info->dovi_split = mp_dovi_split_create(demuxer, sh, allow_hdr10plus);
     }
 }
 
@@ -1929,6 +1952,22 @@ fail:
     return -1;
 }
 
+static struct demux_packet *read_dovi_layered_packet(lavf_priv_t *priv,
+                                                        bool drain)
+{
+    if (!priv->has_dovi_layered)
+        return NULL;
+    for (int i = 0; i < priv->num_streams; i++) {
+        struct mp_dovi_split *split = priv->streams[i]->dovi_split;
+        if (mp_dovi_split_layered_base(split)) {
+            struct demux_packet *dp = mp_dovi_split_read_layered_base(split, drain);
+            if (dp)
+                return dp;
+        }
+    }
+    return NULL;
+}
+
 static bool demux_lavf_read_packet(struct demuxer *demux,
                                    struct demux_packet **mp_pkt)
 {
@@ -1940,6 +1979,10 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         priv->pending_pkt = NULL;
         return true;
     }
+
+    *mp_pkt = read_dovi_layered_packet(priv, false);
+    if (*mp_pkt)
+        return true;
 
     AVPacket *pkt = av_packet_alloc();
     MP_HANDLE_OOM(pkt);
@@ -1976,8 +2019,10 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
             demux_set_error(demux, MPV_ERROR_LOADING_FAILED);
             return false;
         }
-        if (r == AVERROR_EOF)
-            return false;
+        if (r == AVERROR_EOF) {
+            *mp_pkt = read_dovi_layered_packet(priv, true);
+            return *mp_pkt != NULL;
+        }
         MP_WARN(demux, "error reading packet: %s.\n", av_err2str(r));
         if (priv->retry_counter >= 10) {
             demux_set_error(demux, MPV_ERROR_LOADING_FAILED);
@@ -2003,7 +2048,11 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
                                     ? mp_dovi_split_el_stream(info->dovi_split)
                                     : NULL;
     bool need_for_split = split_el && demux_stream_is_selected(split_el);
-    if (!demux_stream_is_selected(stream) && !need_for_split) {
+    struct sh_stream *layered_base = mp_dovi_split_layered_base(info->dovi_layered_source);
+    bool need_for_layered_conversion =
+        layered_base && demux_stream_is_selected(layered_base);
+    if (!demux_stream_is_selected(stream) && !need_for_split &&
+        !need_for_layered_conversion) {
         av_packet_free(&pkt);
         return true; // don't signal EOF if skipping a packet
     }
@@ -2071,6 +2120,14 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         mp_tags_move_from_av_dictionary(tags, &st->metadata);
         double pts = MP_PTS_OR_DEF(dp->pts, dp->dts);
         demux_stream_tags_changed(demux, stream, tags, pts);
+    }
+
+    struct mp_dovi_split *layered = info->dovi_layered_source
+        ? info->dovi_layered_source : info->dovi_split;
+    if (mp_dovi_split_layered_base(layered)) {
+        mp_dovi_split_queue_layer(layered, dp);
+        *mp_pkt = mp_dovi_split_read_layered_base(layered, false);
+        return true;
     }
 
     if (info->dovi_split) {

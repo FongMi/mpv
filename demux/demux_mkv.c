@@ -170,6 +170,7 @@ typedef struct mkv_track {
     AVDOVIDecoderConfigurationRecord *dovi_config;
     bstr hvce;
     struct mp_dovi_split *dovi_split;
+    struct mp_dovi_split *dovi_layered_source;
 } mkv_track_t;
 
 typedef struct mkv_index {
@@ -2359,6 +2360,13 @@ static void pair_dovi_tracks(demuxer_t *demuxer)
     } else {
         bl_sh->codec->source_dv_profile = el_sh->codec->dv_profile;
         bl_sh->codec->source_dv_level = el_sh->codec->dv_level;
+        struct mp_dovi_split *split =
+            mp_dovi_split_create_layered_hdr10plus(demuxer, bl_sh, el_sh, mode);
+        if (split) {
+            bl_track->dovi_split = split;
+            el_track->dovi_layered_source = split;
+            return;
+        }
         if (mode == DEMUX_DOVI_PROFILE7_P81 ||
             (mode == DEMUX_DOVI_PROFILE7_HDR10 &&
              demuxer->opts->dovi_profile7_mode != DEMUX_DOVI_PROFILE7_HDR10)) {
@@ -2378,7 +2386,7 @@ static void detect_dovi_split_tracks(demuxer_t *demuxer)
     for (int i = 0; i < mkv_d->num_tracks; i++) {
         mkv_track_t *track = mkv_d->tracks[i];
         if (track->stream && !track->stream->group)
-            track->dovi_split = mp_dovi_split_create(demuxer, track->stream);
+            track->dovi_split = mp_dovi_split_create(demuxer, track->stream, true);
     }
 }
 
@@ -2984,6 +2992,17 @@ static void mkv_parse_and_add_packet(demuxer_t *demuxer, mkv_track_t *track,
 {
     struct sh_stream *stream = track->stream;
 
+    struct mp_dovi_split *layered = track->dovi_layered_source
+        ? track->dovi_layered_source : track->dovi_split;
+    struct sh_stream *base = mp_dovi_split_layered_base(layered);
+    if (base) {
+        dp->stream = stream->index;
+        mp_dovi_split_queue_layer(layered, dp);
+        while ((dp = mp_dovi_split_read_layered_base(layered, false)))
+            add_packet(demuxer, base, dp);
+        return;
+    }
+
     if (stream->type == STREAM_AUDIO && handle_realaudio(demuxer, track, dp))
         return;
 
@@ -3188,7 +3207,10 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                                     ? mp_dovi_split_el_stream(track->dovi_split)
                                     : NULL;
     bool need_for_split = split_el && demux_stream_is_selected(split_el);
-    if (!demux_stream_is_selected(stream) && !need_for_split)
+    struct sh_stream *layered_base = mp_dovi_split_layered_base(track->dovi_layered_source);
+    bool need_for_layered_conversion =
+        layered_base && demux_stream_is_selected(layered_base);
+    if (!demux_stream_is_selected(stream) && !need_for_split && !need_for_layered_conversion)
         return 0;
 
     current_pts = tc / 1e9 - track->codec_delay;
@@ -3228,7 +3250,7 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
             }
         }
     } else if (track->type == MATROSKA_TRACK_VIDEO) {
-        if (mkv_d->v_skip_to_keyframe)
+        if (mkv_d->v_skip_to_keyframe && !layered_base)
             use_this_block &= keyframe;
     }
 
@@ -3295,7 +3317,9 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
             filepos += data->size;
         }
 
-        if (stream->type == STREAM_VIDEO) {
+        // The EL is consumed as metadata. Only the BL can complete the
+        // keyframe search that restarts the video decoder after seeking.
+        if (stream->type == STREAM_VIDEO && !layered_base) {
             mkv_d->v_skip_to_keyframe = 0;
             mkv_d->skip_to_timecode = INT64_MIN;
             mkv_d->subtitle_preroll = 0;
@@ -3508,8 +3532,17 @@ static bool demux_mkv_read_packet(struct demuxer *demuxer,
         int res;
         struct block_info block;
         res = read_next_block(demuxer, &block);
-        if (res < 0)
+        if (res < 0) {
+            for (int i = 0; i < mkv_d->num_tracks; i++) {
+                struct mp_dovi_split *split = mkv_d->tracks[i]->dovi_split;
+                if (mp_dovi_split_layered_base(split)) {
+                    *pkt = mp_dovi_split_read_layered_base(split, true);
+                    if (*pkt)
+                        return true;
+                }
+            }
             return false;
+        }
         if (res > 0) {
             handle_block(demuxer, &block);
             free_block(&block);
@@ -3830,6 +3863,17 @@ static void probe_first_timestamp(struct demuxer *demuxer)
         MP_VERBOSE(demuxer, "Start PTS: %f\n", demuxer->start_time);
 }
 
+static void mkv_switched_tracks(struct demuxer *demuxer)
+{
+    struct mkv_demuxer *mkv_d = demuxer->priv;
+    for (int i = 0; i < mkv_d->num_tracks; i++) {
+        struct mp_dovi_split *split = mkv_d->tracks[i]->dovi_split;
+        struct sh_stream *base = mp_dovi_split_layered_base(split);
+        if (base && !demux_stream_is_selected(base))
+            mp_dovi_split_reset(split);
+    }
+}
+
 static void mkv_free(struct demuxer *demuxer)
 {
     struct mkv_demuxer *mkv_d = demuxer->priv;
@@ -3847,6 +3891,7 @@ const demuxer_desc_t demuxer_desc_matroska = {
     .read_packet = demux_mkv_read_packet,
     .close = mkv_free,
     .seek = demux_mkv_seek,
+    .switched_tracks = mkv_switched_tracks,
     .load_timeline = build_ordered_chapter_timeline,
 };
 

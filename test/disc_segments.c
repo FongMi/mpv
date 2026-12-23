@@ -37,6 +37,7 @@ enum track_flags {
 struct mp_codec_params {
     const char *codec;
     bool try_android_dovi_fel, prefer_android_dovi_p7, dv_p7_hdr10_fallback;
+    bool dv_hdr10plus_conversion;
     uint8_t dv_profile, source_dv_profile;
 };
 struct sh_stream_group { struct sh_stream **members; int num_members; };
@@ -337,6 +338,13 @@ static void test_bluray_fel_policy(void)
     sync_streams(&demuxer);
     assert(!outer->codec->try_android_dovi_fel && outer->codec->dv_p7_hdr10_fallback);
     assert(outer->codec->source_dv_profile == 7);
+
+    codec.dv_hdr10plus_conversion = true;
+    sync_streams(&demuxer);
+    assert(p.slave_to_outer[0] == outer && outer->codec->dv_hdr10plus_conversion);
+    codec.dv_hdr10plus_conversion = false;
+    sync_streams(&demuxer);
+    assert(!outer->codec->dv_hdr10plus_conversion);
 
     free(outer->codec);
     free(outer);

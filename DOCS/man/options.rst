@@ -4231,6 +4231,27 @@ Demuxer
     Force demuxer type. Use a '+' before the name to force it; this will skip
     some checks. Give the demuxer name as printed by ``--demuxer=help``.
 
+``--demuxer-dovi-hdr10plus=<yes|no>``
+    Enable Dolby Vision to HDR10+ metadata conversion for HEVC with a PQ
+    base layer (default: no). This augments a Profile 7 ``hdr10`` fallback,
+    including paired tracks in Matroska, MP4, and Blu-ray transport streams.
+    Single-track transport streams with a Dolby Vision configuration record
+    are also eligible. Profile 8.1 uses this conversion when
+    ``--demuxer-dovi-profile7`` is ``hdr10`` or ``auto-hdr10``. Native Dolby
+    Vision and preserved enhancement-layer routes keep their priority.
+    Authored HDR10+ takes precedence on each picture. If conversion fails,
+    playback resumes at the current position using the HDR10 base layer
+    and any authored HDR10+ metadata. Synthesis resumes after the gap as
+    soon as Dolby Vision metadata is available again. Non-seekable inputs
+    preserve authored HDR10+ without synthesizing metadata.
+
+    Enable this only for an HDR10+ display without Dolby Vision support.
+    On Android this requires ``--vo=mediacodec_embed`` or the Android
+    direct-output preference, direct MediaCodec decoding, and an HDR10+-capable
+    hardware decoder. Explicitly requiring FEL disables Profile 7 conversion.
+    FFmpeg must provide ``dovi_rpu=convert=hdr10plus``
+    and, for separate enhancement tracks, ``dovi_split=mode=rpu``.
+
 ``--demuxer-dovi-profile7=<preserve|hdr10|p81|auto|auto-hdr10>``
     Select how Dolby Vision Profile 7 is demuxed (default: ``preserve``).
 

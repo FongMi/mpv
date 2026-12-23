@@ -90,6 +90,7 @@ struct demux_opts {
     char **directory_filter;
     int autocreate_playlist;
     int dovi_profile7_mode;
+    bool dovi_hdr10plus;
 };
 
 enum demux_dovi_profile7_mode {

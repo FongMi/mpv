@@ -187,6 +187,8 @@ static void wakeup_core(struct vo *vo) { vo->in->core_wakeups++; }
 
 typedef struct codec { int skip_frame, flushes, feeds, reads; } AVCodecContext;
 typedef struct frame { void *buf[4]; int64_t pts, pkt_dts, duration; } AVFrame;
+typedef struct packet { bool referenced; } AVPacket;
+typedef struct bsf { int flushes; } AVBSFContext;
 struct mp_image {
     int imgfmt, pts, dts, pkt_duration;
     void *planes[4], *hw_device_ref;
@@ -199,9 +201,12 @@ struct mp_filter { void *priv, *log, *packet_pool; };
 typedef struct {
     AVCodecContext *avctx;
     AVFrame *pic;
-    void *avpkt, *codec;
+    AVPacket *avpkt, *hdr10plus_packet;
+    AVBSFContext *hdr10plus_bsf;
+    struct demux_packet *hdr10plus_input;
+    void *codec;
     bool flushing, deferred_eof_reset, hwdec_request_reinit, use_hwdec;
-    bool hwdec_failed, intra_only, hw_probing, force_eof;
+    bool hwdec_failed, intra_only, hw_probing, force_eof, hdr10plus_failed;
     int hwdec_role;
     void *hwdec_dev;
     int wait_for_keyframe, num_requeue_packets, codec_timebase;
@@ -225,6 +230,13 @@ static int avcodec_receive_frame(AVCodecContext *ctx, AVFrame *frame)
 }
 static void prepare_decoding(struct mp_filter *filter) {}
 static void mp_set_av_packet(void *pkt, struct demux_packet *source, int *tbase) {}
+static void av_bsf_flush(AVBSFContext *ctx) { ctx->flushes++; }
+static void av_packet_unref(AVPacket *pkt) { pkt->referenced = false; }
+static int send_hdr10plus_packet(struct mp_filter *vd, AVPacket *input,
+                                struct demux_packet *pkt)
+{
+    abort();
+}
 static struct demux_packet *demux_copy_packet(void *pool, struct demux_packet *p)
 {
     return p;
@@ -410,6 +422,24 @@ static void test_fel_enhancement_seek_passes_packets_to_decoder(void)
            codec.feeds == HWDEC_WAIT_KEYFRAME_COUNT + 2);
 }
 
+static void test_hdr10plus_decoder_reset(void)
+{
+    AVCodecContext codec = {0};
+    AVBSFContext bsf = {0};
+    AVPacket output = {.referenced = true};
+    struct demux_packet input = {0};
+    vd_ffmpeg_ctx ctx = {
+        .avctx = &codec, .hdr10plus_bsf = &bsf, .hdr10plus_packet = &output,
+        .hdr10plus_input = &input, .hdr10plus_failed = true,
+    };
+    struct mp_filter filter = {.priv = &ctx};
+
+    assert(decode_frame(&filter) == AVERROR_EOF && !codec.reads);
+    reset_avctx(&filter);
+    assert(codec.flushes == 1 && bsf.flushes == 1);
+    assert(!output.referenced && !ctx.hdr10plus_input);
+}
+
 static void test_ordinary_decoder_seek_keeps_keyframe_budget(void)
 {
     AVCodecContext codec = {0};
@@ -428,6 +458,7 @@ int main(void)
     test_gpu_mapper_flush();
     test_codec_eof();
     test_fel_enhancement_seek_passes_packets_to_decoder();
+    test_hdr10plus_decoder_reset();
     test_ordinary_decoder_seek_keeps_keyframe_budget();
 #ifndef _WIN32
     assert(pthread_mutex_init(&worker.lock, NULL) == 0);

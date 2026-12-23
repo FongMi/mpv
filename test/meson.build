@@ -602,8 +602,10 @@ bluray_rate = executable('bluray-rate', ['bluray_rate.c', bluray_rate_header])
 test('bluray-rate', bluray_rate)
 
 dovi_bsf_header = custom_target('dovi-bsf-functions',
-    input: files('../demux/dovi_split.c', '../demux/demux.h',
-                 '../demux/demux_mkv.c', '../demux/demux_lavf.c'),
+    input: files('../demux/dovi_split.c', '../demux/dovi_packet_pair.c',
+                 '../demux/dovi_packet_pair.h', '../demux/demux.h',
+                 '../demux/demux_mkv.c', '../demux/demux_lavf.c',
+                 '../demux/stheader.h', '../options/options.h'),
     depend_files: files('vo_android_frame.py'),
     output: 'dovi_bsf_functions.h',
     command: [python, files('dovi_bsf.py'), '--generate', '@OUTPUT@'])

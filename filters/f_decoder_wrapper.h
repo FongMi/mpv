@@ -82,6 +82,12 @@ struct mp_decoder_list *audio_decoder_list(void);
 // This is automatically unset if the target is reached, or on reset.
 void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts);
 
+enum vd_hdr10plus_state {
+    VD_HDR10PLUS_SYNTHESIZING,
+    VD_HDR10PLUS_AUTHORED,
+    VD_HDR10PLUS_FAILED,
+};
+
 enum dec_ctrl {
     VDCTRL_FORCE_HWDEC_FALLBACK, // force software decoding fallback
     VDCTRL_GET_HWDEC,
@@ -94,6 +100,8 @@ enum dec_ctrl {
     // int*: extra hw surfaces retained
     VDCTRL_SET_EXTRA_HW_FRAMES,
     VDCTRL_CHECK_FORCED_EOF,
+    VDCTRL_GET_HDR10PLUS_STATE, // enum vd_hdr10plus_state *
+    VDCTRL_FALLBACK_HDR10PLUS,
     VDCTRL_GET_CODEC_NAME, // const char **, initialized decoder implementation
 };
 
@@ -113,6 +121,9 @@ void mp_decoder_wrapper_reset_params(struct mp_decoder_wrapper *d);
 
 void mp_decoder_wrapper_get_video_dec_params(struct mp_decoder_wrapper *d,
                                              struct mp_image_params *p);
+
+// Select the metadata mode before initializing a video decoder.
+void mp_decoder_wrapper_set_hdr10plus_authored_only(struct mp_decoder_wrapper *d);
 
 bool mp_decoder_wrapper_reinit(struct mp_decoder_wrapper *d);
 

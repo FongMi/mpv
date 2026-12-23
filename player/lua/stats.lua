@@ -1283,6 +1283,8 @@ local function append_dolby_vision(s, track)
     local route
     if fel then
         route = "P7 FEL · Dual MediaCodec + Vulkan"
+    elseif track["dolby-vision-hdr10plus-conversion"] then
+        route = format("P%s → HDR10+ conversion", source == 8 and "8.1" or source)
     elseif p81 or (source == 7 and profile == 8) then
         route = "P7 → P8.1"
     elseif source == 7 and not profile then
