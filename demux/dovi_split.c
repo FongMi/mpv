@@ -36,6 +36,8 @@
 #include "dovi_split.h"
 #include "mpv_talloc.h"
 #if HAVE_ANDROID
+#include <sys/system_properties.h>
+
 #include "misc/jni.h"
 #include "options/m_config.h"
 #include "options/m_option.h"
@@ -217,6 +219,22 @@ static int sync_decoder_parameters(struct mp_dovi_split *s)
 }
 
 #if HAVE_ANDROID
+static bool allow_dual_mediacodec_fel(struct demuxer *demuxer, int width,
+                                      int height)
+{
+    if (sizeof(void *) != 4 || width < 3840 || height <= 1080)
+        return true;
+
+    char device[PROP_VALUE_MAX];
+    if (!__system_property_get("ro.product.device", device) ||
+        strcmp(device, "G08") != 0)
+        return true;
+
+    // The second decoder's buffers can stall UHD playback before the first frame.
+    MP_VERBOSE(demuxer, "Skipping automatic dual MediaCodec FEL on TCL G08.\n");
+    return false;
+}
+
 static bool mediacodec_has_dovi_fel(void)
 {
     const AVCodec *codec = avcodec_find_decoder_by_name("hevc_mediacodec");
@@ -265,7 +283,8 @@ enum demux_dovi_profile7_mode mp_dovi_profile7_mode_for_stream(
                !!(support & MP_ANDROID_HEVC_MAIN10),
                !!(support & MP_ANDROID_FEL_MAIN10));
     codec->try_android_dovi_fel = try_fel &&
-        (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel();
+        (support & MP_ANDROID_FEL_MAIN10) && mediacodec_has_dovi_fel() &&
+        allow_dual_mediacodec_fel(demuxer, width, height);
     bool prefer_native_p7 = policy == DEMUX_DOVI_FEL_TRY_NATIVE ||
                             policy == DEMUX_DOVI_FEL_NATIVE_ONLY;
     codec->prefer_android_dovi_p7 = prefer_native_p7 && !auto_hdr10 &&
