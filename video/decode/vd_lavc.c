@@ -23,6 +23,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
+#include <libavfilter/avfilter.h>
 #include <libavformat/version.h>
 #include <libavutil/common.h>
 #include <libavutil/hwcontext.h>
@@ -719,6 +720,21 @@ static const char *get_mediacodec_mode(vd_ffmpeg_ctx *ctx)
            mp_get_mediacodec_mode(ctx->opts->mediacodec_mode);
 }
 
+static bool needs_software_deinterlacing(struct mp_filter *vd)
+{
+    vd_ffmpeg_ctx *ctx = vd->priv;
+    const AVCodecParameters *par = ctx->codec->lav_codecpar;
+    if (!par || par->codec_id != AV_CODEC_ID_MPEG2VIDEO ||
+        par->field_order == AV_FIELD_UNKNOWN ||
+        par->field_order == AV_FIELD_PROGRESSIVE)
+        return false;
+
+    struct filter_opts *opts = mp_get_config_group(NULL, vd->global, &filter_conf);
+    bool deinterlace = opts->deinterlace != 0;
+    talloc_free(opts);
+    return deinterlace && avfilter_get_by_name("bwdif");
+}
+
 // Select if and which hwdec to use. Also makes sure to get the decode device.
 static void select_and_set_hwdec(struct mp_filter *vd)
 {
@@ -732,6 +748,10 @@ static void select_and_set_hwdec(struct mp_filter *vd)
     const char *mediacodec_name = get_mediacodec_name(ctx);
     const char *mediacodec_mode = get_mediacodec_mode(ctx);
     bool require_mediacodec = mediacodec_name || mediacodec_mode;
+    bool software_deinterlace = HAVE_ANDROID && !direct_mediacodec &&
+        !require_mediacodec && !ctx->opts->software_only &&
+        ctx->hwdec_opts->software_fallback != INT_MAX &&
+        needs_software_deinterlacing(vd);
 
     struct hwdec_info *hwdecs = NULL;
     int num_hwdecs = 0;
@@ -806,6 +826,13 @@ static void select_and_set_hwdec(struct mp_filter *vd)
 
                 if (request.safe && !(hwdec->flags & HWDEC_FLAG_WHITELIST))
                     continue;
+
+                if (software_deinterlace &&
+                    hwdec->lavc_device == AV_HWDEVICE_TYPE_MEDIACODEC) {
+                    MP_VERBOSE(vd, "Skipping %s for MPEG-2 deinterlacing.\n",
+                               hwdec->name);
+                    continue;
+                }
 
                 MP_VERBOSE(vd, "Looking at hwdec %s...\n", hwdec->name);
 
